@@ -57,7 +57,8 @@ jobs:
           if [ ! -f "$DEST" ]; then
             curl -fL "https://codeload.github.com/u-boot/u-boot/tar.gz/refs/tags/v2021.04" -o "$TMPDIR/u-boot.tar.gz"
             tar -xzf "$TMPDIR/u-boot.tar.gz" -C "$TMPDIR"
-            EXTRACTED_DIR="$(tar -tzf "$TMPDIR/u-boot.tar.gz" | head -1)"
+            tar -tzf "$TMPDIR/u-boot.tar.gz" > "$TMPDIR/entries.txt"
+            EXTRACTED_DIR="$(sed -n '1p' "$TMPDIR/entries.txt")"
             EXTRACTED_DIR="${EXTRACTED_DIR%/}"
             if [ "$EXTRACTED_DIR" != "u-boot-2021.04" ]; then
               mv "$TMPDIR/$EXTRACTED_DIR" "$TMPDIR/u-boot-2021.04"
@@ -82,6 +83,7 @@ jobs:
       - name: Build toolchain, kernel & dmxcsa.ko
         working-directory: ni-buildsystem
         run: |
+          mkdir -p .build .deps .files-list .log staging
           mkdir -p root/var/update
           make BOXMODEL=${{ env.BOXMODEL }} host-u-boot
           make BOXMODEL=${{ env.BOXMODEL }} crosstool-ng
