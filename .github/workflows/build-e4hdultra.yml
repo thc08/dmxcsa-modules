@@ -45,23 +45,24 @@ jobs:
             ni-buildsystem/cross
             ni-buildsystem/download
           key: ni-toolchain-${{ env.BOXMODEL }}-v1
-      - name: Cache NI toolchain & downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ni-buildsystem/cross
-            ni-buildsystem/download
-          key: ni-toolchain-${{ env.BOXMODEL }}-v1
-
-      - name: Pre-fetch U-Boot archive (DENX mirror fallback)
+      - name: Pre-fetch U-Boot archive
         run: |
           DEST="ni-buildsystem/download/u-boot-2021.04.tar.bz2"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
           mkdir -p "$(dirname "$DEST")"
           if [ -f "$DEST" ] && ! bzip2 -t "$DEST" 2>/dev/null; then
             rm -f "$DEST"
           fi
           if [ ! -f "$DEST" ]; then
-            wget -O "$DEST" "https://cyberbits.eu"
+            curl -fL "https://codeload.github.com/u-boot/u-boot/tar.gz/refs/tags/v2021.04" -o "$TMPDIR/u-boot.tar.gz"
+            tar -xzf "$TMPDIR/u-boot.tar.gz" -C "$TMPDIR"
+            EXTRACTED_DIR="$(tar -tzf "$TMPDIR/u-boot.tar.gz" | head -1)"
+            EXTRACTED_DIR="${EXTRACTED_DIR%/}"
+            if [ "$EXTRACTED_DIR" != "u-boot-2021.04" ]; then
+              mv "$TMPDIR/$EXTRACTED_DIR" "$TMPDIR/u-boot-2021.04"
+            fi
+            tar -cjf "$DEST" -C "$TMPDIR" u-boot-2021.04
             bzip2 -t "$DEST"
           fi
 
