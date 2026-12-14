@@ -19,7 +19,14 @@ jobs:
       - name: Checkout your fork (with submodules)
         uses: actions/checkout@v4
         with:
+          path: fork
           submodules: recursive
+
+      - name: Checkout ni-buildsystem
+        uses: actions/checkout@v4
+        with:
+          repository: neutrino-images/ni-buildsystem
+          path: ni-buildsystem
 
       - name: Install buildsystem dependencies
         run: |
@@ -31,29 +38,26 @@ jobs:
             zlib1g-dev libncurses5-dev libncursesw5-dev libssl-dev \
             python3 python3-dev bc cpio rsync help2man
 
-      - name: Clone ni-buildsystem
-        run: |
-          git clone --depth 1 https://github.com ~/ni-buildsystem
-
-
       - name: Cache NI toolchain & downloads
         uses: actions/cache@v4
         with:
           path: |
-            ~/ni-buildsystem/cross
-            ~/ni-buildsystem/download
+            ni-buildsystem/cross
+            ni-buildsystem/download
           key: ni-toolchain-${{ env.BOXMODEL }}-v1
 
       - name: Configure ni-buildsystem to use this fork
         run: |
-          mkdir -p ~/ni-buildsystem/package/dmxcsa
-          cp recipes/neutrino/ni/dmxcsa.mk ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
-          sed -i "s|DMXCSA_SITE = .*|DMXCSA_SITE = https://github.com/${{ github.repository_owner }}|" ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
-          sed -i "s|DMXCSA_VERSION = .*|DMXCSA_VERSION = ${{ github.sha }}|" ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
-          sed -i "s|origin/master|${{ github.sha }}|g" ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          OWNER="${{ github.repository_owner }}"
+          SHA="${{ github.sha }}"
+          mkdir -p ni-buildsystem/package/dmxcsa
+          cp fork/recipes/neutrino/ni/dmxcsa.mk ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|DMXCSA_SITE = .*|DMXCSA_SITE = https://github.com/${OWNER}|" ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|DMXCSA_VERSION = .*|DMXCSA_VERSION = ${SHA}|" ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|origin/master|${SHA}|g" ni-buildsystem/package/dmxcsa/dmxcsa.mk
 
       - name: Build toolchain, kernel & dmxcsa.ko
-        working-directory: ~/ni-buildsystem
+        working-directory: ni-buildsystem
         run: |
           mkdir -p root/var/update
           make BOXMODEL=${{ env.BOXMODEL }} host-u-boot
@@ -63,7 +67,7 @@ jobs:
       - name: Prepare output module
         run: |
           mkdir -p out
-          KO=$(ls -t ~/ni-buildsystem/root/lib/modules/*/extra/dmxcsa.ko | head -1)
+          KO=$(ls -t ni-buildsystem/root/lib/modules/*/extra/dmxcsa.ko | head -1)
           VER=$(strings "$KO" | grep -m1 '^vermagic=' | cut -d= -f2- | cut -d' ' -f1)
           strings "$KO" | grep -m1 '^vermagic='
           cp "$KO" "out/dmxcsa-ni_${{ env.BOXMODEL }}-${VER}.ko"
