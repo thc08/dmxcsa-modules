@@ -45,6 +45,24 @@ jobs:
             ni-buildsystem/cross
             ni-buildsystem/download
           key: ni-toolchain-${{ env.BOXMODEL }}-v1
+      - name: Cache NI toolchain & downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ni-buildsystem/cross
+            ni-buildsystem/download
+          key: ni-toolchain-${{ env.BOXMODEL }}-v1
+
+      - name: Pre-fetch U-Boot archive (DENX mirror fallback)
+        run: |
+          mkdir -p ni-buildsystem/download
+          if [ ! -f ni-buildsystem/download/u-boot-2021.04.tar.bz2 ]; then
+            wget -O ni-buildsystem/download/u-boot-2021.04.tar.bz2 \
+              https://cyberbits.eu
+          fi
+
+      - name: Configure ni-buildsystem to use this fork
+        run: |
 
       - name: Configure ni-buildsystem to use this fork
         run: |
