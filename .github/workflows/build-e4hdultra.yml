@@ -55,10 +55,14 @@ jobs:
 
       - name: Pre-fetch U-Boot archive (DENX mirror fallback)
         run: |
-          mkdir -p ni-buildsystem/download
-          if [ ! -f ni-buildsystem/download/u-boot-2021.04.tar.bz2 ]; then
-            wget -O ni-buildsystem/download/u-boot-2021.04.tar.bz2 \
-              https://cyberbits.eu
+          DEST="ni-buildsystem/download/u-boot-2021.04.tar.bz2"
+          mkdir -p "$(dirname "$DEST")"
+          if [ -f "$DEST" ] && ! bzip2 -t "$DEST" 2>/dev/null; then
+            rm -f "$DEST"
+          fi
+          if [ ! -f "$DEST" ]; then
+            wget -O "$DEST" "https://cyberbits.eu"
+            bzip2 -t "$DEST"
           fi
 
       - name: Configure ni-buildsystem to use this fork
