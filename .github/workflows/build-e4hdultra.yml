@@ -1,0 +1,75 @@
+name: Build e4hdultra (Neutrino)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - mein-dmxcsa
+    paths:
+      - 'src/**'
+      - 'recipes/**'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BOXMODEL: e4hdultra
+
+    steps:
+      - name: Checkout your fork (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install buildsystem dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git subversion mercurial cvs wget curl \
+            gawk bison flex texinfo gettext autopoint libtool libtool-bin \
+            autoconf automake pkg-config cmake unzip zip bzip2 xz-utils \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libssl-dev \
+            python3 python3-dev bc cpio rsync help2man
+
+      - name: Clone ni-buildsystem
+        run: |
+          git clone --depth 1 https://github.com ~/ni-buildsystem
+
+      - name: Cache NI toolchain & downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/ni-buildsystem/cross
+            ~/ni-buildsystem/download
+          key: ni-toolchain-${{ env.BOXMODEL }}-v1
+
+      - name: Configure ni-buildsystem to use this fork
+        run: |
+          mkdir -p ~/ni-buildsystem/package/dmxcsa
+          cp recipes/neutrino/ni/dmxcsa.mk ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|DMXCSA_SITE = .*|DMXCSA_SITE = https://github.com{{ github.repository_owner }}|" ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|DMXCSA_VERSION = .*|DMXCSA_VERSION = ${{ github.sha }}|" ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|origin/master|${{ github.sha }}|g" ~/ni-buildsystem/package/dmxcsa/dmxcsa.mk
+
+      - name: Build toolchain, kernel & dmxcsa.ko
+        working-directory: ~/ni-buildsystem
+        run: |
+          mkdir -p root/var/update
+          make BOXMODEL=${{ env.BOXMODEL }} host-u-boot
+          make BOXMODEL=${{ env.BOXMODEL }} crosstool-ng
+          make BOXMODEL=${{ env.BOXMODEL }} dmxcsa
+
+      - name: Prepare output module
+        run: |
+          mkdir -p out
+          KO=$(ls -t ~/ni-buildsystem/root/lib/modules/*/extra/dmxcsa.ko | head -1)
+          VER=$(strings "$KO" | grep -m1 '^vermagic=' | cut -d= -f2- | cut -d' ' -f1)
+          strings "$KO" | grep -m1 '^vermagic='
+          cp "$KO" "out/dmxcsa-ni_${{ env.BOXMODEL }}-${VER}.ko"
+          ls -lh out/
+
+      - name: Upload dmxcsa.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmxcsa-ni-e4hdultra
+          path: out/*.ko
