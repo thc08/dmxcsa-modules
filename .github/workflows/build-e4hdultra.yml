@@ -86,6 +86,7 @@ jobs:
           mkdir -p .build .deps .files-list .log staging
           mkdir -p root/var/update
           make BOXMODEL=${{ env.BOXMODEL }} host-u-boot
+          make BOXMODEL=${{ env.BOXMODEL }} host-kmod
           make BOXMODEL=${{ env.BOXMODEL }} crosstool-ng
           make BOXMODEL=${{ env.BOXMODEL }} dmxcsa
 
