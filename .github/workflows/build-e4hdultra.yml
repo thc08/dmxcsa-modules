@@ -79,6 +79,8 @@ jobs:
           sed -i "s|DMXCSA_SITE = .*|DMXCSA_SITE = https://github.com/${OWNER}|" ni-buildsystem/package/dmxcsa/dmxcsa.mk
           sed -i "s|DMXCSA_VERSION = .*|DMXCSA_VERSION = ${SHA}|" ni-buildsystem/package/dmxcsa/dmxcsa.mk
           sed -i "s|origin/master|${SHA}|g" ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|ZLIB_VERSION = .*|ZLIB_VERSION = 1.3.1|" ni-buildsystem/package/zlib/zlib.mk
+          sed -i "s|ZLIB_SITE = .*|ZLIB_SITE = https://github.com/madler/zlib/releases/download/v\$(ZLIB_VERSION)|" ni-buildsystem/package/zlib/zlib.mk
 
       - name: Build toolchain, kernel & dmxcsa.ko
         working-directory: ni-buildsystem
