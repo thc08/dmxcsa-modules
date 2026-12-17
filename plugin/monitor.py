@@ -124,10 +124,12 @@ imageInfo = ImageInfo()
 class DmxcsaConfig(object):
 	PARAMETERS = "/sys/module/dmxcsa/parameters"
 	CHECK = 10000  # ms
+	TEST = "test_cw"
 
 	def __init__(self):
 		self.entries = []
 		self.parameters = []
+		self.test = None
 		self.module = None
 		self.timer = None
 
@@ -135,13 +137,15 @@ class DmxcsaConfig(object):
 		if not self.entries:
 			if not hasattr(config, "softcsa"):
 				config.softcsa = ConfigSubsection()
-			delays = [("0", _("Disabled")), ("-1", _("Automatic"))] + [(str(x), _("%d ms") % x) for x in list(range(250, 2001, 250)) + list(range(2500, 6001, 500))]
+			steps = list(range(250, 2001, 250)) + list(range(2500, 6001, 500))
+			delays = [("0", _("Disabled")), ("-1", _("Automatic"))] + [(str(x), _("%d ms") % x) for x in steps]
 			buffers = [("0", _("Disabled"))] + [(str(x), _("%d ms") % x) for x in range(100, 2001, 100)]
 			self.add("enabled", "enabled", lambda: ConfigYesNo(default=True), _("Enable dmxcsa"), _("Switches the software descrambling of CSA-ALT channels on or off. Takes effect with the next channel switch."))
-			self.add("playbackDelay", "delay", lambda: ConfigSelection(default="-1", choices=delays), _("CW delay compensation"), _("Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch."))
+			self.add("playbackDelay", "delay", lambda: ConfigSelection(default="-1", choices=delays), _("CW delay compensation"), _("Compensates for CWs that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a CW came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch."))
 			self.add("bufferTime", "prebuffer", lambda: ConfigSelection(default="0", choices=buffers), _("Decoder start delay"), _("Select the delay to buffer descrambled data before starting playback. This can reduce AC3 audio dropouts by ensuring enough data is available when the decoder starts. Higher values are more stable but increase channel switch time."))
 			if hasattr(config.softcsa, "notifications"):  # Only images with the toast messages have it.
-				self.entries.append((config.softcsa.notifications, _("Show CW notifications"), _("Shows a short message on screen when a descrambling key (CW) arrives too late or does not open the channel. The details are always written to the debug log.")))
+				self.entries.append((config.softcsa.notifications, _("Show CW notifications"), _("Shows a short message on screen when a CW arrives too late or does not open the channel. The details are always written to the debug log.")))
+			self.test = ConfigSelection(default="1000", choices=[("bad", "BAD")] + [(str(x), _("%d ms late") % x) for x in steps])  # Not a setting, never saved.
 		return self.entries
 
 	def add(self, name, parameter, create, title, description):
@@ -159,8 +163,11 @@ class DmxcsaConfig(object):
 		try:
 			with open(join(self.PARAMETERS, parameter), "w") as fd:
 				fd.write("{0}\n".format(self.text(value)))
-		except (IOError, OSError):  # Module not loaded or without this parameter.
+		except (IOError, OSError):  # Module not loaded, without this parameter or refusing the value.
 			pass
+
+	def testWaiting(self):  # The test the module still has to do: "bad", a number of ms or nothing.
+		return readLine(join(self.PARAMETERS, self.TEST)).strip()
 
 	def start(self):  # The settings go to the module only when set; a module loaded anew starts from its defaults again.
 		if self.timer is None:
@@ -234,6 +241,7 @@ class Layout(object):
 	HISTORY_X1 = 1220
 	HISTORY = 30
 	HISTORY_HEIGHT = 38
+	TEST = (72, 600, 1148, 26)
 	LEGEND_RIGHT = 1219
 	LEGEND_Y = 517
 	LEGEND_BOX = 11
@@ -246,7 +254,7 @@ class Layout(object):
 
 	def __init__(self):
 		width = getDesktop(0).size().width()
-		self.factor, self.suffix = (4.0 / 3.0, "fhd") if width >= 1900 else (8.0 / 9.0, "hd")
+		self.factor, self.suffix = (16.0 / 9.0, "wqhd") if width >= 2500 else (4.0 / 3.0, "fhd") if width >= 1900 else (8.0 / 9.0, "hd")
 
 	def scale(self, value):
 		return int(round(value * self.factor))
@@ -311,7 +319,7 @@ class DmxcsaStatus(object):
 
 	def readLogs(self):
 		parts = []
-		for name, title in (("latecw", _("Late control words")), ("badcw", _("Wrong control words")), ("drops", _("Dropouts"))):
+		for name, title in (("latecw", _("Late CWs")), ("badcw", _("Wrong CWs")), ("drops", _("Dropouts"))):
 			text = self.readFile(join(self.MODULE, name))
 			if text is None:
 				text = _("not available")
@@ -320,7 +328,7 @@ class DmxcsaStatus(object):
 		return "\n\n".join(parts)
 
 	def parse(self, text):
-		status = {"enabled": False, "active": False, "source": "", "target": "", "delay": "", "delayMs": "", "algo": "", "keys": "", "video": "", "cpu": None}
+		status = {"enabled": False, "active": False, "source": "", "target": "", "delay": "", "delayMs": "", "algo": "", "keys": "", "video": "", "cpu": None, "writes": 0}
 		for counter in self.COUNTERS:
 			status[counter] = 0
 		version = readLine(join(self.MODULE, "version")).strip()
@@ -371,6 +379,9 @@ class DmxcsaStatus(object):
 		io = search(r"(\d+)\s+write errors", text)
 		if io:
 			status["writeErrors"] = int(io.group(1))
+		writes = search(r"(\d+)\s+writes", service)
+		if writes:  # To the decoder, by the running service only.
+			status["writes"] = int(writes.group(1))
 		line = search(r"\n\s*line\s+(\d+)\s+of\s+(\d+)\s*KB,\s*(\d+)\s+dropped", text)
 		if line:
 			status["dropped"] = int(line.group(3))
@@ -469,6 +480,7 @@ class Evaluation(object):
 	RECENT = 10  # Ticks the status pill looks back on.
 	HOLD = 2  # Quiet ticks before a service counts as ended.
 	BLOCK = 1  # Ticks in one history block.
+	SHORT = 0.5  # Seconds, a tick sooner than that after the last one says nothing about a standstill.
 	WORSE = "-gar"
 
 	def __init__(self, size):
@@ -492,6 +504,7 @@ class Evaluation(object):
 		self.live = None
 		self.delta = {}
 		state = "-"
+		waiting = False
 		previous = self.previous
 		if status and previous and status["version"] == previous["version"] and status["sections"] == previous["sections"] and status["scrambled"] >= previous["scrambled"] and status["descrambled"] >= previous["descrambled"]:
 			self.delta = {x: max(0, status[x] - previous[x]) for x in DmxcsaStatus.COUNTERS}
@@ -506,8 +519,9 @@ class Evaluation(object):
 			if status["active"] and self.delta["scrambled"]:
 				self.live = Format.percent(self.delta["descrambled"], self.delta["scrambled"])
 				state = "r" if self.delta["writeErrors"] or self.delta["dropped"] or self.live < 95.0 else "a" if self.delta["noKey"] or events else "g"
-			elif status["active"]:
-				state = "a" if events else "g"
+			elif status["active"]:  # Nothing for the decoder any more: the module waits for a late CW, a block without data.
+				waiting = bool(previous["writes"]) and status["writes"] == previous["writes"] and self.interval > self.SHORT
+				state = "a" if events else "-" if waiting else "g"
 		else:
 			self.hold = 0
 		self.previous = status
@@ -515,7 +529,7 @@ class Evaluation(object):
 			if self.last is None:
 				self.last = self.cursor
 			self.recent = []
-		elif self.interval is not None and state != "-":  # The first tick, and the one of a switch, have nothing to compare with yet.
+		elif self.interval is not None and (state != "-" or waiting):  # The first tick, and the one of a switch, have nothing to compare with yet.
 			self.recent = (self.recent + [state])[-self.RECENT:]
 			current = self.history[self.cursor] if self.blockTicks else "-"
 			self.history[self.cursor] = max(current, state, key=self.WORSE.index)
@@ -574,20 +588,22 @@ class DmxcsaSettings(Screen):
 		layout = Layout()
 		scale = layout.scale
 		self.entries = dmxcsaConfig.setup()
+		self.rows = self.entries + [(dmxcsaConfig.test, _("Test: next CW"), _("The next CW arrives late or wrong (BAD) once. Yellow starts the test, the monitor shows the effect."))]
 		x, y = layout.window(1000, 560)
 		label = '<widget name="%s" position="%d,%d" size="%d,%d" font="Regular;%d" foregroundColor="#00%06x" backgroundColor="#000a0a0c" transparent="1" halign="%s" valign="center" noWrap="1" zPosition="2" />'
 		skin = ["<screen name=\"DmxcsaSettings\" position=\"{0},{1}\" size=\"{2},{3}\" flags=\"wfNoBorder\" backgroundColor=\"#000a0a0c\">".format(x, y, scale(1000), scale(560))]
 		skin.append("<widget name=\"header\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00e11423\" backgroundColor=\"#000a0a0c\" />".format(scale(30), scale(20), scale(940), scale(40), scale(28)))
 		skin.append("<widget name=\"cursor\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(scale(30), scale(self.ROWS_Y), scale(940), scale(self.ROW_HEIGHT - 6), COLORS["d"]))
-		for index in range(len(self.entries)):
-			y = self.ROWS_Y + index * self.ROW_HEIGHT
+		skin.append("<eLabel position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(scale(30), scale(self.rowY(len(self.entries)) - 10), scale(940), max(1, scale(1)), GREY))
+		for index in range(len(self.rows)):
+			y = self.rowY(index)
 			skin.append(label % ("name{0}".format(index), scale(46), scale(y), scale(560), scale(self.ROW_HEIGHT - 6), scale(21), WHITE, "left"))
 			skin.append(label % ("value{0}".format(index), scale(614), scale(y), scale(340), scale(self.ROW_HEIGHT - 6), scale(21), WHITE, "right"))
-		skin.append("<widget name=\"description\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" />".format(scale(30), scale(self.ROWS_Y + 4 * self.ROW_HEIGHT + 20), scale(940), scale(150), scale(17), GREY))
-		for name, color, x in Layout.KEYS[:2]:
-			skin.append("<eLabel position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(scale(x - 30), scale(524), scale(16), scale(16), color))
+		skin.append("<widget name=\"description\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" />".format(scale(30), scale(self.rowY(len(self.rows)) + 10), scale(940), scale(150), scale(17), GREY))
+		for name, color, x in Layout.KEYS[:3]:
+			skin.append("<widget name=\"{5}box\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(scale(x - 30), scale(524), scale(16), scale(16), color, name))
 			skin.append("<widget source=\"{0}\" render=\"Label\" position=\"{1},{2}\" size=\"{3},{4}\" font=\"Regular;{5}\" foregroundColor=\"#00ffffff\" backgroundColor=\"#000a0a0c\" transparent=\"1\" valign=\"center\" zPosition=\"2\" />".format(name, scale(x - 6), scale(518), scale(190), scale(28), scale(20)))
-		skin.append("<widget name=\"help\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" halign=\"right\" />".format(scale(500), scale(520), scale(470), scale(28), scale(15), GREY))
+		skin.append("<widget name=\"help\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" halign=\"right\" />".format(scale(690), scale(520), scale(280), scale(28), scale(15), GREY))
 		skin.append("</screen>")
 		self.skin = "\n".join(skin)
 		Screen.__init__(self, session)
@@ -600,7 +616,10 @@ class DmxcsaSettings(Screen):
 		self["help"] = Label("{0}  ·  {1}".format(_("UP/DOWN select"), _("LEFT/RIGHT change")))
 		self["key_red"] = StaticText(_("Cancel"))
 		self["key_green"] = StaticText(_("Save"))
-		for index, (element, title, description) in enumerate(self.entries):
+		self["key_yellow"] = StaticText(_("Start test") if self.testable() else "")
+		for name, color, x in Layout.KEYS[:3]:
+			self["{0}box".format(name)] = Label("")
+		for index, (element, title, description) in enumerate(self.rows):
 			self["name{0}".format(index)] = Label(title)
 			self["value{0}".format(index)] = Label(self.valueText(element))
 		self["actions"] = ActionMap(["OkCancelActions", "ColorActions", "DirectionActions"], {
@@ -608,6 +627,7 @@ class DmxcsaSettings(Screen):
 			"cancel": self.keyCancel,
 			"red": self.keyCancel,
 			"green": self.keySave,
+			"yellow": self.keyTest,
 			"up": lambda: self.select(-1),
 			"down": lambda: self.select(1),
 			"left": lambda: self.change(KEY_LEFT),
@@ -615,19 +635,24 @@ class DmxcsaSettings(Screen):
 		}, -1)
 		self.onLayoutFinish.append(self.layoutFinished)
 
+	def rowY(self, index):  # The test stands below a line of its own.
+		return self.ROWS_Y + index * self.ROW_HEIGHT + (16 if index >= len(self.entries) else 0)
+
 	def layoutFinished(self):
+		if not self["key_yellow"].getText():
+			self["key_yellowbox"].hide()
 		self.select(0)
 
 	def select(self, step):
-		self.index = (self.index + step) % len(self.entries)
-		self["cursor"].instance.move(ePoint(self.layout.scale(30), self.layout.scale(self.ROWS_Y + self.index * self.ROW_HEIGHT)))
-		for index in range(len(self.entries)):
+		self.index = (self.index + step) % len(self.rows)
+		self["cursor"].instance.move(ePoint(self.layout.scale(30), self.layout.scale(self.rowY(self.index))))
+		for index in range(len(self.rows)):
 			self["value{0}".format(index)].instance.setForegroundColor(gRGB(COLORS["g"] if index == self.index else WHITE))
 			self["value{0}".format(index)].instance.invalidate()
-		self["description"].setText(self.entries[self.index][2])
+		self["description"].setText(self.rows[self.index][2])
 
 	def change(self, key):
-		element = self.entries[self.index][0]
+		element = self.rows[self.index][0]
 		element.handleKey(key)
 		self["value{0}".format(self.index)].setText(self.valueText(element))
 
@@ -641,6 +666,15 @@ class DmxcsaSettings(Screen):
 		configfile.save()
 		self.close()
 
+	def testable(self):  # Without a channel being descrambled the module would keep the test for a later one.
+		status = dmxcsaStatus.read()
+		return bool(status and status["active"])
+
+	def keyTest(self):
+		if self["key_yellow"].getText() and self.testable():
+			dmxcsaConfig.write(DmxcsaConfig.TEST, dmxcsaConfig.test.value)
+			self.keySave()
+
 	def keyCancel(self):
 		for element, title, description in self.entries:
 			element.cancel()
@@ -649,7 +683,7 @@ class DmxcsaSettings(Screen):
 
 class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
-	VERSION = "1.0.5"
+	VERSION = "1.0.7"
 	INTERVAL = 1000
 
 	def __init__(self, session):
@@ -662,7 +696,7 @@ class DmxcsaMonitor(Screen):
 		self.cpuPrevious = None
 		for name in ("pill",) + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)):
 			self[name] = Pixmap()
-		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "subline", "ecm") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
+		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "subline", "ecm", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
 		self["ringtitle"] = Label(_("% descrambled"))
 		for index, text in enumerate(Layout.CHAIN_TITLES):
@@ -723,7 +757,7 @@ class DmxcsaMonitor(Screen):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "center"))
 		x, y, w, h = Layout.RING_TITLE
 		skin.append(label % ("ringtitle", scale(x), scale(y), scale(w), scale(h), scale(17), GREY, "center"))
-		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("ecm", Layout.ECM, 15, COLORS["g"])):
+		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("ecm", Layout.ECM, 15, COLORS["g"]), ("test", Layout.TEST, 17, COLORS["a"])):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "left"))
 		for index in range(4):
 			x = layout.chainX(index)
@@ -847,7 +881,12 @@ class DmxcsaMonitor(Screen):
 			self["historyframe"].instance.move(ePoint(*self.framePositions[evaluation.last]))
 			self["historyframe"].show()
 		self.updateEcm(active)
+		self.updateTest()
 		self.updateSystem(status)
+
+	def updateTest(self):
+		waiting = dmxcsaConfig.testWaiting()
+		self.setText("test", "" if not waiting else _("Test: next CW will be wrong ...") if waiting == "bad" else _("Test: next CW comes %s ms late ...") % waiting)
 
 	def updateEcm(self, active):  # Only while dmxcsa descrambles, the file of a channel before can stay behind.
 		reader, milliseconds = dmxcsaStatus.readEcm() if active else (None, None)
@@ -863,10 +902,10 @@ class DmxcsaMonitor(Screen):
 		delta = self.evaluation.delta
 		hint = ""
 		if delta.get("noKey", 0) > 3:
-			hint = "   ·   {0}".format(_('packets without key'))
+			hint = "   ·   {0}".format(_('packets without CW'))
 		elif delta.get("writeErrors", 0):
 			hint = "   ·   {0}".format(_('write errors'))
-		parts = ["dmxcsa {0}".format(status['version'] or '?'), status["algo"] or "–", "{0}: {1}".format(_('Keys'), ' + '.join(status['keys'].split()) or '–'), _("ACTIVE") if active else _("READY")]
+		parts = ["dmxcsa {0}".format(status['version'] or '?'), status["algo"] or "–", "{0}: {1}".format(_('CWs'), ' + '.join(status['keys'].split()) or '–'), _("ACTIVE") if active else _("READY")]
 		if active and status["video"]:
 			parts.append(status["video"])
 		self.setText("subline", "{0}{1}".format('   ·   '.join(parts), hint))

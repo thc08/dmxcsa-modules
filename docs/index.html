@@ -13,6 +13,7 @@
 		--line: #dde2e8;
 		--accent: #2f6fde;
 		--code: #eef1f5;
+		--test: #b35900;
 	}
 	@media (prefers-color-scheme: dark) {
 		:root {
@@ -23,6 +24,7 @@
 			--line: #2a3340;
 			--accent: #7aa7ff;
 			--code: #1f2732;
+			--test: #f0a050;
 		}
 	}
 	* { box-sizing: border-box; }
@@ -37,7 +39,7 @@
 	p { margin: 0 0 12px; }
 	.muted { color: var(--muted); font-size: 0.9rem; }
 	a { color: var(--accent); }
-	input {
+	input[type="search"] {
 		width: 100%;
 		margin: 16px 0 8px;
 		padding: 12px 14px;
@@ -47,6 +49,16 @@
 		border: 1px solid var(--line);
 		border-radius: 8px;
 	}
+	.switch { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 12px; cursor: pointer; }
+	.switch input { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--test); }
+	.test {
+		margin: 14px 0 4px;
+		padding: 10px 12px;
+		border: 1px solid var(--test);
+		border-radius: 8px;
+	}
+	.test h3 { margin-top: 10px; }
+	.test > h3:first-child { margin-top: 0; color: var(--test); }
 	input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 	.box {
 		background: var(--panel);
@@ -88,6 +100,7 @@
 	<p class="muted">Find the installer for your receiver in the latest release of
 	<a href="https://github.com/oe-alliance-kernels/dmxcsa-modules">dmxcsa-modules</a>.</p>
 	<input id="q" type="search" placeholder="Box name, e.g. dm900" autocomplete="off" autofocus>
+	<label class="switch"><input id="test" type="checkbox"> Show test versions</label>
 	<p id="status" class="muted">Loading the release…</p>
 	<div id="list"></div>
 </main>
@@ -96,7 +109,13 @@ const REPO = "oe-alliance-kernels/dmxcsa-modules";
 const q = document.getElementById("q");
 const status = document.getElementById("status");
 const list = document.getElementById("list");
+const test = document.getElementById("test");
 let boxes = [];
+// the latest release, and the test version ahead of it: its tag and boxes,
+// loaded once it is asked for
+let latest = "";
+let preview = null;
+let previewState = "";
 // the installers of the monitor plugin in the release, for enigma2 and for
 // Neutrino, each with its version
 const PLUGINS = { oe: "enigma2-plugin-extensions-dmxcsamonitor_", neutrino: "neutrino-plugin-dmxcsamonitor_" };
@@ -190,13 +209,94 @@ function pluginPart(p) {
 	return [h3, files, code];
 }
 
+// the files of a box and how they are installed
+function sections(parts, plugin) {
+	const out = [];
+	// one section per image; a box of enigma2 alone needs no heading
+	const titled = parts.length > 1 || parts[0].sys !== "oe";
+	for (const p of parts) {
+		if (titled) {
+			const h3 = document.createElement("h3");
+			h3.textContent = SYSTEMS.find(s => s.key === p.sys).title;
+			out.push(h3);
+		}
+		const files = document.createElement("div");
+		files.className = "files";
+		const modules = p.assets.filter(a => a.name.endsWith(".ko")).length;
+		for (const a of p.assets) {
+			const link = document.createElement("a");
+			link.href = a.browser_download_url;
+			link.textContent = a.name;
+			const note = document.createElement("span");
+			note.textContent = describe(a.name, boxOf(a.name), modules);
+			files.append(link, note);
+		}
+		out.push(files);
+		const lines = [];
+		for (const a of p.assets) {
+			if (a.name.endsWith(".ipk")) lines.push("opkg install /tmp/" + a.name);
+			if (a.name.endsWith(".deb")) lines.push("dpkg -i /tmp/" + a.name);
+		}
+		if (lines.length) {
+			const code = document.createElement("code");
+			code.textContent = lines.join("\n");
+			out.push(code);
+		} else if (p.sys !== "oe") {
+			const hint = document.createElement("p");
+			hint.className = "muted";
+			const link = document.createElement("a");
+			link.href = README;
+			link.textContent = "README";
+			hint.append("No installer: set the module up by hand as the ", link, " describes.");
+			out.push(hint);
+		}
+		if (plugin) out.push(...pluginPart(p));
+	}
+	return out;
+}
+
+const previewOf = name => test.checked && preview ? preview.boxes.find(b => b.name === name) : null;
+
+// the test version of a box, and the way back from it: for opkg that is a
+// downgrade, dpkg takes the older one as it is
+function testPart(b, next) {
+	const div = document.createElement("div");
+	div.className = "test";
+	const h3 = document.createElement("h3");
+	h3.textContent = "Test version " + preview.tag;
+	const hint = document.createElement("p");
+	hint.className = "muted";
+	const link = document.createElement("a");
+	link.href = "https://github.com/" + REPO + "/releases/tag/" + preview.tag;
+	link.textContent = "What is new";
+	// GitHub allows no ~ in a file name, the package managers need it
+	hint.append("For testers, not finished yet. ", link, ". Once installed it is listed as " +
+		preview.tag.replace("-next", "~next") + ", the same version.");
+	div.append(h3, hint, ...sections(next.parts, false));
+	const back = (b.parts || []).flatMap(p => p.assets).map(a => a.name)
+		.filter(n => next.parts.some(p => p.assets.some(a => boxOf(a.name) === boxOf(n) && a.name.slice(-4) === n.slice(-4))))
+		.flatMap(n => n.endsWith(".ipk") ? ["opkg install --force-downgrade /tmp/" + n] : n.endsWith(".deb") ? ["dpkg -i /tmp/" + n] : []);
+	if (back.length) {
+		const p = document.createElement("p");
+		p.className = "muted";
+		p.textContent = "Back to " + latest + ", with the installer above:";
+		const code = document.createElement("code");
+		code.textContent = back.join("\n");
+		div.append(p, code);
+	}
+	return div;
+}
+
 function render() {
 	if (!boxes.length) return;
 	const term = q.value.trim().toLowerCase();
-	const hits = term ? boxes.filter(b => b.name.includes(term) || b.aliases.some(a => a.includes(term))) : [];
+	// a box only the test version knows joins while that is shown
+	const all = !test.checked || !preview ? boxes : boxes.concat(preview.boxes
+		.filter(n => !boxes.some(b => b.name === n.name)).map(n => ({ name: n.name, aliases: n.aliases })));
+	const hits = term ? all.filter(b => b.name.includes(term) || b.aliases.some(a => a.includes(term))) : [];
 	list.replaceChildren();
 	if (!term) {
-		status.textContent = boxes.length + " receivers. Type a box name.";
+		status.textContent = boxes.length + " receivers. Type a box name." + (test.checked ? previewState : "");
 		return;
 	}
 	status.textContent = hits.length ? hits.length + " found" : "No receiver matches \"" + q.value.trim() + "\".";
@@ -206,81 +306,74 @@ function render() {
 		const h = document.createElement("h2");
 		h.textContent = b.name;
 		div.append(h);
-		// one section per image; a box of enigma2 alone needs no heading
-		const titled = b.parts.length > 1 || b.parts[0].sys !== "oe";
-		for (const p of b.parts) {
-			if (titled) {
-				const h3 = document.createElement("h3");
-				h3.textContent = SYSTEMS.find(s => s.key === p.sys).title;
-				div.append(h3);
-			}
-			const files = document.createElement("div");
-			files.className = "files";
-			const modules = p.assets.filter(a => a.name.endsWith(".ko")).length;
-			for (const a of p.assets) {
-				const link = document.createElement("a");
-				link.href = a.browser_download_url;
-				link.textContent = a.name;
-				const note = document.createElement("span");
-				note.textContent = describe(a.name, boxOf(a.name), modules);
-				files.append(link, note);
-			}
-			div.append(files);
-			const lines = [];
-			for (const a of p.assets) {
-				if (a.name.endsWith(".ipk")) lines.push("opkg install /tmp/" + a.name);
-				if (a.name.endsWith(".deb")) lines.push("dpkg -i /tmp/" + a.name);
-			}
-			if (lines.length) {
-				const code = document.createElement("code");
-				code.textContent = lines.join("\n");
-				div.append(code);
-			} else if (p.sys !== "oe") {
-				const hint = document.createElement("p");
-				hint.className = "muted";
-				const link = document.createElement("a");
-				link.href = README;
-				link.textContent = "README";
-				hint.append("No installer: set the module up by hand as the ", link, " describes.");
-				div.append(hint);
-			}
-			div.append(...pluginPart(p));
-		}
+		if (b.parts) div.append(...sections(b.parts, true));
+		const next = previewOf(b.name);
+		if (next) div.append(testPart(b, next));
 		list.append(div);
 	}
 }
 
-fetch("https://api.github.com/repos/" + REPO + "/releases/latest")
-	.then(r => r.ok ? r.json() : Promise.reject(r.status))
+// the receivers of a release with their files
+function collect(rel) {
+	// box name -> image -> files
+	const byBox = new Map();
+	for (const a of rel.assets) {
+		const raw = boxOf(a.name);
+		if (!raw) continue;
+		const split = splitBox(raw);
+		const sys = split.sys;
+		const name = ALIASES[split.name] ? ALIASES[split.name].box : split.name;
+		if (!byBox.has(name)) byBox.set(name, new Map());
+		const parts = byBox.get(name);
+		if (!parts.has(sys)) parts.set(sys, { sys, raw, assets: [] });
+		parts.get(sys).assets.push(a);
+	}
+	// installer first, the one under another machine name after it, then
+	// the raw modules
+	const rank = n => n.endsWith(".ipk") ? (ALIASES[boxOf(n)] ? 1 : 0) : n.endsWith(".deb") ? 2 : 3;
+	const order = s => SYSTEMS.findIndex(x => x.key === s);
+	return [...byBox].map(([name, parts]) => ({
+		name,
+		aliases: Object.keys(ALIASES).filter(a => ALIASES[a].box === name),
+		parts: [...parts.values()].sort((x, y) => order(x.sys) - order(y.sys)).map(p => ({
+			...p,
+			assets: p.assets.sort((x, y) => rank(x.name) - rank(y.name) || x.name.localeCompare(y.name))
+		}))
+	})).sort((x, y) => x.name.localeCompare(y.name));
+}
+
+const API = "https://api.github.com/repos/" + REPO + "/releases";
+const load = url => fetch(url).then(r => r.ok ? r.json() : Promise.reject(r.status));
+
+// the newest prerelease, as long as its version is still to come: 2.1.0-next2
+// goes once 2.1.0 is out
+function loadPreview() {
+	if (!test.checked || !latest || previewState) return;
+	previewState = " Loading the test version…";
+	load(API + "?per_page=5")
+		.then(rels => {
+			const base = tag => tag.replace(/^v/, "").split("-")[0];
+			const rel = rels.find(r => r.prerelease && !r.draft &&
+				base(r.tag_name).localeCompare(base(latest), undefined, { numeric: true }) > 0);
+			preview = rel ? { tag: rel.tag_name, boxes: collect(rel) } : null;
+			previewState = preview ? " Test version " + preview.tag + " for " + preview.boxes.length + (preview.boxes.length === 1 ? " receiver." : " receivers.")
+				: " There is no test version at the moment.";
+		})
+		.catch(() => {
+			previewState = " The test version could not be loaded.";
+		})
+		.finally(render);
+	render();
+}
+
+load(API + "/latest")
 	.then(rel => {
-		// box name -> image -> files
-		const byBox = new Map();
-		for (const a of rel.assets) {
-			const raw = boxOf(a.name);
-			if (!raw) continue;
-			const split = splitBox(raw);
-			const sys = split.sys;
-			const name = ALIASES[split.name] ? ALIASES[split.name].box : split.name;
-			if (!byBox.has(name)) byBox.set(name, new Map());
-			const parts = byBox.get(name);
-			if (!parts.has(sys)) parts.set(sys, { sys, raw, assets: [] });
-			parts.get(sys).assets.push(a);
-		}
-		// installer first, the one under another machine name after it, then
-		// the raw modules
-		const rank = n => n.endsWith(".ipk") ? (ALIASES[boxOf(n)] ? 1 : 0) : n.endsWith(".deb") ? 2 : 3;
-		const order = s => SYSTEMS.findIndex(x => x.key === s);
-		boxes = [...byBox].map(([name, parts]) => ({
-			name,
-			aliases: Object.keys(ALIASES).filter(a => ALIASES[a].box === name),
-			parts: [...parts.values()].sort((x, y) => order(x.sys) - order(y.sys)).map(p => ({
-				...p,
-				assets: p.assets.sort((x, y) => rank(x.name) - rank(y.name) || x.name.localeCompare(y.name))
-			}))
-		})).sort((x, y) => x.name.localeCompare(y.name));
+		boxes = collect(rel);
+		latest = rel.tag_name;
 		for (const key in PLUGINS) plugins[key] = pluginOf(rel.assets, PLUGINS[key]);
 		document.querySelector("h1").textContent = "dmxcsa modules " + rel.tag_name;
 		render();
+		loadPreview();
 	})
 	.catch(() => {
 		status.replaceChildren("The release list could not be loaded. Open the ");
@@ -291,6 +384,11 @@ fetch("https://api.github.com/repos/" + REPO + "/releases/latest")
 	});
 
 q.addEventListener("input", render);
+test.addEventListener("change", () => {
+	if (!preview) previewState = "";
+	render();
+	loadPreview();
+});
 </script>
 </body>
 </html>

@@ -2,12 +2,13 @@
 -- Port of the Enigma2 plugin by keggy6893 (plugin/monitor.py), same layout,
 -- same images, same evaluation. Prototype.
 
-local VERSION = "1.0.5"
+local VERSION = "1.0.7"
 local INTERVAL = 1.0 -- seconds between two readings
 
 local PROC = "/proc/dmxcsa"
 local MODULE = "/sys/module/dmxcsa"
 local PARAMETERS = MODULE .. "/parameters"
+local TEST = PARAMETERS .. "/test_cw" -- a test for the next key: "bad" or a number of ms, empty once the module has done it
 local CONFIG = "/var/tuxbox/config/dmxcsa.conf" -- the settings, the init script of the NI package loads the module with them
 local MODULES_EXTRA = "/var/etc/modules.extra" -- DDT: rcS loads each line with insmod, the fields after the module are its parameters
 
@@ -275,6 +276,7 @@ local function parse(text)
 	if first then
 		status.writeErrors = tonumber(errors)
 	end
+	status.writes = tonumber(service:match("(%d+)%s+writes") or 0) -- to the decoder, by the running service only
 	local dropped
 	first, _, _, _, dropped = text:find("\n%s*line%s+(%d+)%s+of%s+(%d+)%s*KB,%s*(%d+)%s+dropped")
 	if not first then
@@ -354,7 +356,7 @@ end
 
 local function readLogs()
 	local parts = {}
-	for _, entry in ipairs({ { "latecw", "Late control words" }, { "badcw", "Wrong control words" }, { "drops", "Dropouts" } }) do
+	for _, entry in ipairs({ { "latecw", "Late CWs" }, { "badcw", "Wrong CWs" }, { "drops", "Dropouts" } }) do
 		local text = readFile(MODULE .. "/" .. entry[1])
 		text = text and trim(text) or tr("not available")
 		if text == "" then
@@ -445,6 +447,7 @@ end
 
 local RECENT = 10 -- ticks the status pill looks back on
 local HOLD = 2 -- quiet ticks before a service counts as ended
+local SHORT = 0.5 -- seconds, a tick sooner than that after the last one says nothing about a standstill
 local WORSE = "-gar"
 
 local function worse(a, b)
@@ -475,6 +478,7 @@ function Evaluation:update(status, now)
 	self.live = nil
 	self.delta = {}
 	local state = "-"
+	local waiting = false
 	local previous = self.previous
 	if status and previous and status.version == previous.version and status.sections == previous.sections and status.scrambled >= previous.scrambled and status.descrambled >= previous.descrambled then
 		for _, counter in ipairs(COUNTERS) do
@@ -499,8 +503,9 @@ function Evaluation:update(status, now)
 			else
 				state = "g"
 			end
-		elseif status.active then
-			state = events and "a" or "g"
+		elseif status.active then -- nothing for the decoder any more: the module waits for a late CW, a block without data
+			waiting = previous.writes > 0 and status.writes == previous.writes and self.interval > SHORT
+			state = events and "a" or waiting and "-" or "g"
 		end
 	else
 		self.hold = 0
@@ -511,7 +516,7 @@ function Evaluation:update(status, now)
 			self.last = self.cursor
 		end
 		self.recent = {}
-	elseif self.interval and state ~= "-" then -- the first tick, and the one of a switch, have nothing to compare with yet
+	elseif self.interval and (state ~= "-" or waiting) then -- the first tick, and the one of a switch, have nothing to compare with yet
 		table.insert(self.recent, state)
 		if #self.recent > RECENT then
 			table.remove(self.recent, 1)
@@ -571,6 +576,7 @@ local Layout = {
 	HISTORY_X1 = 1220,
 	HISTORY = 30,
 	HISTORY_HEIGHT = 38,
+	TEST = { 72, 600, 1148, 26 },
 	LEGEND_RIGHT = 1219,
 	LEGEND_Y = 517,
 	LEGEND_BOX = 11,
@@ -697,6 +703,7 @@ function Monitor.new()
 		service = label(Layout.SERVICE, 27, WHITE),
 		subline = label(Layout.SUBLINE, 16, GREY),
 		ecm = label(Layout.ECM, 15, COLORS.g),
+		test = label(Layout.TEST, 17, COLORS.a),
 		author = label(Layout.AUTHOR, 14, GREY, "right"),
 	}
 	local pill = Layout.PILL
@@ -914,7 +921,19 @@ function Monitor:update()
 	end
 	self:updateEcm(active)
 	self:updateHistory()
+	self:updateTest()
 	self:updateSystem(status)
+end
+
+function Monitor:updateTest()
+	local waiting = trim(readLine(TEST))
+	local text = ""
+	if waiting == "bad" then
+		text = tr("Test: next CW will be wrong ...")
+	elseif waiting ~= "" then
+		text = string.format(tr("Test: next CW comes %s ms late ..."), waiting)
+	end
+	self:setText("test", text)
 end
 
 -- only while dmxcsa descrambles, the file of a channel before can stay behind
@@ -960,12 +979,12 @@ function Monitor:updateCounters(status, color, active)
 	local delta = evaluation.delta
 	local hint = ""
 	if (delta.noKey or 0) > 3 then
-		hint = "   ·   " .. tr("packets without key")
+		hint = "   ·   " .. tr("packets without CW")
 	elseif (delta.writeErrors or 0) > 0 then
 		hint = "   ·   " .. tr("write errors")
 	end
 	local keys = status.keys:gsub(" ", " + ")
-	local parts = { "dmxcsa " .. (status.version ~= "" and status.version or "?"), status.algo ~= "" and status.algo or "–", tr("Keys") .. ": " .. (keys ~= "" and keys or "–"), active and tr("ACTIVE") or tr("READY") }
+	local parts = { "dmxcsa " .. (status.version ~= "" and status.version or "?"), status.algo ~= "" and status.algo or "–", tr("CWs") .. ": " .. (keys ~= "" and keys or "–"), active and tr("ACTIVE") or tr("READY") }
 	if active and status.video ~= "" then
 		parts[#parts + 1] = status.video
 	end
@@ -1108,12 +1127,40 @@ local function showText(title, text)
 	end
 end
 
+local STEPS = {} -- ms, for the delay and for the test
+for value = 250, 2000, 250 do
+	STEPS[#STEPS + 1] = value
+end
+for value = 2500, 6000, 500 do
+	STEPS[#STEPS + 1] = value
+end
+
+local testEntry -- no setting, only kept until the monitor is closed
+
+local function testRow()
+	if not testEntry then
+		local choices = { { "bad", "BAD" } }
+		for _, value in ipairs(STEPS) do
+			choices[#choices + 1] = { tostring(value), string.format(tr("%d ms late"), value) }
+		end
+		testEntry = { index = 1, choices = choices, title = tr("Test: next CW"), description = tr("The next CW arrives late or wrong (BAD) once. Yellow starts the test, the monitor shows the effect.") }
+		for index, choice in ipairs(choices) do
+			if choice[1] == "1000" then
+				testEntry.index = index
+			end
+		end
+	end
+	return testEntry
+end
+
+local function testable() -- without a channel being descrambled the module would keep the test for a later one
+	local status = readStatus()
+	return status ~= nil and status.active
+end
+
 local function settingsEntries()
 	local delays = { { "0", tr("Disabled") }, { "-1", tr("Automatic") } }
-	for value = 250, 2000, 250 do
-		delays[#delays + 1] = { tostring(value), value .. " ms" }
-	end
-	for value = 2500, 6000, 500 do
+	for _, value in ipairs(STEPS) do
 		delays[#delays + 1] = { tostring(value), value .. " ms" }
 	end
 	local buffers = { { "0", tr("Disabled") } }
@@ -1122,7 +1169,7 @@ local function settingsEntries()
 	end
 	local entries = {
 		{ parameter = "enabled", choices = { { "1", tr("Yes") }, { "0", tr("No") } }, title = tr("Enable dmxcsa"), description = tr("Switches the software descrambling of CSA-ALT channels on or off. Takes effect with the next channel switch.") },
-		{ parameter = "delay", choices = delays, title = tr("CW delay compensation"), description = tr("Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch.") },
+		{ parameter = "delay", choices = delays, title = tr("CW delay compensation"), description = tr("Compensates for CWs that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a CW came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch.") },
 		{ parameter = "prebuffer", choices = buffers, title = tr("Decoder start delay"), description = tr("Select the delay to buffer descrambled data before starting playback. This can reduce AC3 audio dropouts by ensuring enough data is available when the decoder starts. Higher values are more stable but increase channel switch time.") },
 	}
 	for _, entry in ipairs(entries) do
@@ -1181,43 +1228,59 @@ end
 local function showSettings()
 	local ROWS_Y, ROW_HEIGHT = 80, 48
 	local entries = settingsEntries()
+	local rows = { testRow() }
+	for index, entry in ipairs(entries) do
+		table.insert(rows, index, entry)
+	end
+	local keys = { { tr("Cancel"), 0xe11423, 60 }, { tr("Save"), 0x46d778, 280 } }
+	if testable() then
+		keys[3] = { tr("Start test"), 0xf4c400, 500 }
+	end
+	local function rowY(index) -- the test stands below a line of its own
+		return ROWS_Y + (index - 1) * ROW_HEIGHT + (index > #entries and 16 or 0)
+	end
 	local selected = 1
 	hideMonitor()
 	local x, y = window()
 	while true do
 		window()
 		drawText(tr("dmxcsa Settings"), x + scale(30), y + scale(20), scale(940), scale(40), 28, 0xe11423)
-		box(x + scale(30), y + scale(ROWS_Y + (selected - 1) * ROW_HEIGHT), scale(940), scale(ROW_HEIGHT - 6), COLORS.d)
-		for index, entry in ipairs(entries) do
-			local top = y + scale(ROWS_Y + (index - 1) * ROW_HEIGHT)
+		box(x + scale(30), y + scale(rowY(selected)), scale(940), scale(ROW_HEIGHT - 6), COLORS.d)
+		box(x + scale(30), y + scale(rowY(#entries + 1) - 10), scale(940), math.max(1, scale(1)), GREY)
+		for index, entry in ipairs(rows) do
+			local top = y + scale(rowY(index))
 			drawText(entry.title, x + scale(46), top, scale(560), scale(ROW_HEIGHT - 6), 21, WHITE)
 			drawText(entry.choices[entry.index][2], x + scale(614), top, scale(340), scale(ROW_HEIGHT - 6), 21, index == selected and COLORS.g or WHITE, "right")
 		end
-		local lines = wrap(entries[selected].description, scale(940), 17)
+		local lines = wrap(rows[selected].description, scale(940), 17)
 		local lineHeight = math.floor(17 * factor * 1.35 + 0.5)
 		for row, line in ipairs(lines) do
 			if row * lineHeight > scale(150) then
 				break
 			end
-			drawText(line, x + scale(30), y + scale(ROWS_Y + 4 * ROW_HEIGHT + 20) + (row - 1) * lineHeight, scale(940), lineHeight, 17, GREY)
+			drawText(line, x + scale(30), y + scale(rowY(#rows + 1) + 10) + (row - 1) * lineHeight, scale(940), lineHeight, 17, GREY)
 		end
-		for index, key in ipairs({ { tr("Cancel"), 0xe11423, 60 }, { tr("Save"), 0x46d778, 280 } }) do
+		for index, key in ipairs(keys) do
 			box(x + scale(key[3] - 30), y + scale(524), scale(16), scale(16), key[2])
 			drawText(key[1], x + scale(key[3] - 6), y + scale(518), scale(190), scale(28), 20, 0xffffff)
 		end
-		drawText(tr("UP/DOWN select") .. "  ·  " .. tr("LEFT/RIGHT change"), x + scale(500), y + scale(520), scale(470), scale(28), 15, GREY, "right")
+		drawText(tr("UP/DOWN select") .. "  ·  " .. tr("LEFT/RIGHT change"), x + scale(690), y + scale(520), scale(280), scale(28), 15, GREY, "right")
 		local msg = waitKey()
 		if isExit(msg) or msg == RC.red then
 			break
 		elseif msg == RC.ok or msg == RC.green then
 			saveSettings(entries)
 			break
+		elseif msg == RC.yellow and keys[3] and testable() then
+			writeFile(TEST, testRow().choices[testRow().index][1] .. "\n")
+			saveSettings(entries)
+			break
 		elseif msg == RC.up then
-			selected = (selected - 2) % #entries + 1
+			selected = (selected - 2) % #rows + 1
 		elseif msg == RC.down then
-			selected = selected % #entries + 1
+			selected = selected % #rows + 1
 		elseif msg == RC.left or msg == RC.right then
-			local entry = entries[selected]
+			local entry = rows[selected]
 			entry.index = (entry.index - 1 + (msg == RC.right and 1 or -1)) % #entry.choices + 1
 		end
 	end

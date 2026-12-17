@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.7
+
+- While the module holds the stream back for a late CW, the blocks of the
+  history are grey (no data). Until now they were green although the
+  picture may stand still. The block in which the late CW comes in is
+  yellow as before.
+- The monitor and its settings have their own size for skins in WQHD
+  (2560x1440). Until now they were drawn in the size for Full HD there,
+  which is too small.
+
+## 1.0.6
+
+- The settings can test how the module copes with a late or wrong CW:
+  pick BAD or a number of ms below the settings and press yellow. The
+  monitor then shows the effect. Until now this took a shell on the
+  receiver. The yellow key is only there while a channel is being
+  descrambled.
+
 ## 1.0.5
 
 - The titles and the legend follow the language of the image. Until now
