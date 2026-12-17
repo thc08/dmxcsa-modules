@@ -254,7 +254,7 @@ class Layout(object):
 
 	def __init__(self):
 		width = getDesktop(0).size().width()
-		self.factor, self.suffix = (4.0 / 3.0, "fhd") if width >= 1900 else (8.0 / 9.0, "hd")
+		self.factor, self.suffix = (16.0 / 9.0, "wqhd") if width >= 2500 else (4.0 / 3.0, "fhd") if width >= 1900 else (8.0 / 9.0, "hd")
 
 	def scale(self, value):
 		return int(round(value * self.factor))
@@ -268,6 +268,13 @@ class Layout(object):
 
 	def rowXY(self, index):
 		return self.ROWS_X + index % 2 * self.ROWS_DX, self.ROWS_Y + index // 2 * self.ROWS_DY
+
+	def keys(self, count):  # The colour keys of the windows for texts and settings.
+		skin = []
+		for name, color, x in self.KEYS[:count]:
+			skin.append("<widget name=\"{5}box\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(self.scale(x - 30), self.scale(524), self.scale(16), self.scale(16), color, name))
+			skin.append("<widget source=\"{0}\" render=\"Label\" position=\"{1},{2}\" size=\"{3},{4}\" font=\"Regular;{5}\" foregroundColor=\"#00ffffff\" backgroundColor=\"#000a0a0c\" transparent=\"1\" valign=\"center\" zPosition=\"2\" />".format(name, self.scale(x - 6), self.scale(518), self.scale(190), self.scale(28), self.scale(20)))
+		return skin
 
 	def historyX(self, index):
 		width = (self.HISTORY_X1 - self.HISTORY_X0) / float(self.HISTORY)
@@ -328,7 +335,7 @@ class DmxcsaStatus(object):
 		return "\n\n".join(parts)
 
 	def parse(self, text):
-		status = {"enabled": False, "active": False, "source": "", "target": "", "delay": "", "delayMs": "", "algo": "", "keys": "", "video": "", "cpu": None}
+		status = {"enabled": False, "active": False, "source": "", "target": "", "delay": "", "delayMs": "", "algo": "", "keys": "", "video": "", "cpu": None, "writes": 0}
 		for counter in self.COUNTERS:
 			status[counter] = 0
 		version = readLine(join(self.MODULE, "version")).strip()
@@ -379,6 +386,9 @@ class DmxcsaStatus(object):
 		io = search(r"(\d+)\s+write errors", text)
 		if io:
 			status["writeErrors"] = int(io.group(1))
+		writes = search(r"(\d+)\s+writes", service)
+		if writes:  # To the decoder, by the running service only.
+			status["writes"] = int(writes.group(1))
 		line = search(r"\n\s*line\s+(\d+)\s+of\s+(\d+)\s*KB,\s*(\d+)\s+dropped", text)
 		if line:
 			status["dropped"] = int(line.group(3))
@@ -477,6 +487,7 @@ class Evaluation(object):
 	RECENT = 10  # Ticks the status pill looks back on.
 	HOLD = 2  # Quiet ticks before a service counts as ended.
 	BLOCK = 1  # Ticks in one history block.
+	SHORT = 0.5  # Seconds, a tick sooner than that after the last one says nothing about a standstill.
 	WORSE = "-gar"
 
 	def __init__(self, size):
@@ -500,6 +511,7 @@ class Evaluation(object):
 		self.live = None
 		self.delta = {}
 		state = "-"
+		waiting = False
 		previous = self.previous
 		if status and previous and status["version"] == previous["version"] and status["sections"] == previous["sections"] and status["scrambled"] >= previous["scrambled"] and status["descrambled"] >= previous["descrambled"]:
 			self.delta = {x: max(0, status[x] - previous[x]) for x in DmxcsaStatus.COUNTERS}
@@ -514,8 +526,9 @@ class Evaluation(object):
 			if status["active"] and self.delta["scrambled"]:
 				self.live = Format.percent(self.delta["descrambled"], self.delta["scrambled"])
 				state = "r" if self.delta["writeErrors"] or self.delta["dropped"] or self.live < 95.0 else "a" if self.delta["noKey"] or events else "g"
-			elif status["active"]:
-				state = "a" if events else "g"
+			elif status["active"]:  # Nothing for the decoder any more: the module waits for a late CW, a block without data.
+				waiting = bool(previous["writes"]) and status["writes"] == previous["writes"] and self.interval > self.SHORT
+				state = "a" if events else "-" if waiting else "g"
 		else:
 			self.hold = 0
 		self.previous = status
@@ -523,7 +536,7 @@ class Evaluation(object):
 			if self.last is None:
 				self.last = self.cursor
 			self.recent = []
-		elif self.interval is not None and state != "-":  # The first tick, and the one of a switch, have nothing to compare with yet.
+		elif self.interval is not None and (state != "-" or waiting):  # The first tick, and the one of a switch, have nothing to compare with yet.
 			self.recent = (self.recent + [state])[-self.RECENT:]
 			current = self.history[self.cursor] if self.blockTicks else "-"
 			self.history[self.cursor] = max(current, state, key=self.WORSE.index)
@@ -554,24 +567,52 @@ class DmxcsaText(Screen):
 		layout = Layout()
 		scale = layout.scale
 		x, y = layout.window(1000, 560)
-		self.skin = """<screen name="DmxcsaText" position="{0},{1}" size="{2},{3}" flags="wfNoBorder" backgroundColor="#000a0a0c">
+		skin = ["""<screen name="DmxcsaText" position="{0},{1}" size="{2},{3}" flags="wfNoBorder" backgroundColor="#000a0a0c">
 			<widget name="header" position="{4},{5}" size="{6},{7}" font="Regular;{8}" foregroundColor="#00e11423" backgroundColor="#000a0a0c" />
 			<widget name="text" position="{9},{10}" size="{11},{12}" font="Regular;{13}" foregroundColor="#00f5f5f5" backgroundColor="#000a0a0c" />
-			<widget name="help" position="{14},{15}" size="{16},{17}" font="Regular;{18}" foregroundColor="#0096969b" backgroundColor="#000a0a0c" halign="right" />
-		</screen>""".format(x, y, scale(1000), scale(560), scale(30), scale(20), scale(940), scale(40), scale(28), scale(30), scale(75), scale(940), scale(415), scale(17), scale(30), scale(520), scale(940), scale(28), scale(15))
+			<widget name="help" position="{14},{15}" size="{16},{17}" font="Regular;{18}" foregroundColor="#0096969b" backgroundColor="#000a0a0c" halign="right" />""".format(x, y, scale(1000), scale(560), scale(30), scale(20), scale(940), scale(40), scale(28), scale(30), scale(75), scale(940), scale(415), scale(17), scale(490), scale(520), scale(480), scale(28), scale(15))]
+		skin.extend(layout.keys(2))
+		skin.append("</screen>")
+		self.skin = "\n".join(skin)
 		Screen.__init__(self, session)
 		self.setTitle(title)
+		self.texts = (sub(r"\bcw=[0-9A-Fa-f]+", lambda x: "cw={0}".format("*" * (len(x.group(0)) - 3)), text), text)  # Without and with the CWs.
+		self.showCws = False
+		self.pages = []
 		self["header"] = Label(title)
-		self["text"] = ScrollLabel(text)
+		self["text"] = ScrollLabel(self.texts[0])
 		self["help"] = Label("{0}  ·  {1}".format(_("UP/DOWN scroll"), _("OK/EXIT close")))
-		self["actions"] = ActionMap(["OkCancelActions", "DirectionActions"], {
+		self["key_red"] = StaticText(_("Close"))
+		self["key_green"] = StaticText(_("Show CWs") if self.texts[0] != text else "")
+		self["key_redbox"] = Label("")
+		self["key_greenbox"] = Label("")
+		self["actions"] = ActionMap(["OkCancelActions", "ColorActions", "DirectionActions"], {
 			"ok": self.close,
 			"cancel": self.close,
-			"up": self["text"].pageUp,
-			"down": self["text"].pageDown,
-			"left": self["text"].pageUp,
-			"right": self["text"].pageDown
+			"red": self.close,
+			"green": self.toggleCws,
+			"up": lambda: self.turn("pageUp"),
+			"down": lambda: self.turn("pageDown"),
+			"left": lambda: self.turn("pageUp"),
+			"right": lambda: self.turn("pageDown")
 		}, -1)
+		self.onLayoutFinish.append(self.layoutFinished)
+
+	def layoutFinished(self):
+		if not self["key_green"].getText():
+			self["key_greenbox"].hide()
+
+	def turn(self, direction):
+		self.pages.append(direction)
+		getattr(self["text"], direction)()
+
+	def toggleCws(self):
+		if self["key_green"].getText():
+			self.showCws = not self.showCws
+			self["key_green"].setText(_("Hide CWs") if self.showCws else _("Show CWs"))
+			self["text"].setText(self.texts[self.showCws])
+			for direction in self.pages:  # A new text starts at its top, go back to the same place.
+				getattr(self["text"], direction)()
 
 
 class DmxcsaSettings(Screen):
@@ -594,9 +635,7 @@ class DmxcsaSettings(Screen):
 			skin.append(label % ("name{0}".format(index), scale(46), scale(y), scale(560), scale(self.ROW_HEIGHT - 6), scale(21), WHITE, "left"))
 			skin.append(label % ("value{0}".format(index), scale(614), scale(y), scale(340), scale(self.ROW_HEIGHT - 6), scale(21), WHITE, "right"))
 		skin.append("<widget name=\"description\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" />".format(scale(30), scale(self.rowY(len(self.rows)) + 10), scale(940), scale(150), scale(17), GREY))
-		for name, color, x in Layout.KEYS[:3]:
-			skin.append("<widget name=\"{5}box\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(scale(x - 30), scale(524), scale(16), scale(16), color, name))
-			skin.append("<widget source=\"{0}\" render=\"Label\" position=\"{1},{2}\" size=\"{3},{4}\" font=\"Regular;{5}\" foregroundColor=\"#00ffffff\" backgroundColor=\"#000a0a0c\" transparent=\"1\" valign=\"center\" zPosition=\"2\" />".format(name, scale(x - 6), scale(518), scale(190), scale(28), scale(20)))
+		skin.extend(layout.keys(3))
 		skin.append("<widget name=\"help\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" halign=\"right\" />".format(scale(690), scale(520), scale(280), scale(28), scale(15), GREY))
 		skin.append("</screen>")
 		self.skin = "\n".join(skin)
@@ -677,7 +716,7 @@ class DmxcsaSettings(Screen):
 
 class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
-	VERSION = "1.0.6"
+	VERSION = "1.0.7"
 	INTERVAL = 1000
 
 	def __init__(self, session):

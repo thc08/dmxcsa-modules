@@ -48,6 +48,12 @@ msgstr "▲▼ blättern"
 msgid "OK/EXIT close"
 msgstr "OK / EXIT schließen"
 
+msgid "Show CWs"
+msgstr "CWs zeigen"
+
+msgid "Hide CWs"
+msgstr "CWs verbergen"
+
 msgid "by %s"
 msgstr "von %s"
 
