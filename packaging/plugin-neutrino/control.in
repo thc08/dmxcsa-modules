@@ -1,0 +1,9 @@
+Package: neutrino-plugin-dmxcsamonitor
+Version: @VER@-r0
+Description: dmxcsa Monitor for Neutrino: live status and settings of the dmxcsa module.
+Architecture: all
+Section: extra
+Priority: optional
+Maintainer: OE-Alliance Team
+License: Proprietary (keggy6893), see LICENSE in the plugin folder
+Source: https://github.com/oe-alliance-kernels/dmxcsa-modules

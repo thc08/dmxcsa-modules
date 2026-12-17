@@ -58,7 +58,17 @@ if [ -r /proc/dmxcsa ]; then
 	grep . $S/parameters/* 2>/dev/null | sed "s|^$S/parameters/||"
 else
 	echo "dmxcsa not loaded (no /proc/dmxcsa)"
+	# why the load failed is only in the kernel log: the module's own errors,
+	# a symbol the kernel lacks, a symbol version that disagrees
+	echo "-- dmesg:"
+	dmesg 2>/dev/null | grep -iE "dmxcsa|unknown symbol|disagrees" | tail -n 30
+	# a weak box may also have run out of memory for it
+	grep -iE "^(MemFree|MemAvailable|Vmalloc[A-Za-z]*):" /proc/meminfo
 fi
+# the settings enigma2 and the monitor plugin keep for dmxcsa; an old
+# config.softcsa.enabled=false of the removed userspace SoftCSA shows up here too
+echo "-- enigma2 settings:"
+grep "^config\.softcsa\." /etc/enigma2/settings 2>/dev/null
 
 echo "== autoload"
 # sysvinit: the installer registers /etc/init.d/dmxcsa to start at S66.

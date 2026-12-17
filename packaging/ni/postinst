@@ -45,7 +45,9 @@ while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do
 	i=$((i+1))
 done
 
-insmod /lib/modules/$(uname -r)/extra/dmxcsa.ko
+# the settings of the dmxcsa Monitor plugin, key=value per line
+opts=$(grep -E '^[a-z_]+=[0-9-]+$' /var/tuxbox/config/dmxcsa.conf 2>/dev/null)
+insmod /lib/modules/$(uname -r)/extra/dmxcsa.ko $opts
 exit 0
 EOS
 chmod 755 /etc/init.d/dmxcsa

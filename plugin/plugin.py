@@ -10,6 +10,7 @@ def main(session, **kwargs):
 
 def sessionstart(reason, **kwargs):
 	dmxcsaConfig.setup()
+	dmxcsaConfig.start()
 
 
 def Plugins(**kwargs):

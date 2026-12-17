@@ -267,7 +267,7 @@ cat > /etc/init.d/dmxcsa <<'EOF'
 [ "$1" = start ] || exit 0
 i=0
 while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-insmod /lib/modules/$(uname -r)/extra/dmxcsa.ko
+insmod /lib/modules/$(uname -r)/extra/dmxcsa.ko $(grep -E '^[a-z_]+=[0-9-]+$' /var/tuxbox/config/dmxcsa.conf 2>/dev/null)
 EOF
 chmod 755 /etc/init.d/dmxcsa
 ln -sf ../init.d/dmxcsa /etc/rcS.d/S66dmxcsa
@@ -286,16 +286,42 @@ grep -qx /var/etc/dmxcsa/dmxcsa.ko /var/etc/modules.extra 2>/dev/null ||
 **buildsystem-ddt, all others** (ARM and MIPS, ipbox55/99/9900, tf7700): their
 `modules.extra` comes before the DVB driver or not at all, so a line in
 `/etc/init.d/rcS` loads the module just before Neutrino starts. A new image
-brings its own `rcS`, run the last command again then.
+brings its own `rcS`, run the last two commands again then; they also replace
+the line of an earlier version of this guide, which left out the settings of
+the [monitor](#dmxcsa-monitor-for-neutrino).
 
 ```sh
 mkdir -p /var/etc/dmxcsa
 cp /tmp/dmxcsa-ddt_<box>-<kernel>.ko /var/etc/dmxcsa/dmxcsa.ko
-grep -q dmxcsa /etc/init.d/rcS ||
-	sed -i '/^[[:space:]]*until false/i i=0; while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; insmod /var/etc/dmxcsa/dmxcsa.ko' /etc/init.d/rcS
+sed -i '/dmxcsa\.ko/d' /etc/init.d/rcS
+sed -i '/^[[:space:]]*until false/i i=0; while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; insmod /var/etc/dmxcsa/dmxcsa.ko $(grep -E "^[a-z_]+=[0-9-]+$" /var/tuxbox/config/dmxcsa.conf 2>/dev/null)' /etc/init.d/rcS
 ```
 
 On the box the module is always called `dmxcsa.ko`. **Reboot** afterwards.
+
+#### dmxcsa Monitor for Neutrino
+
+The [dmxcsa Monitor](plugin/) as a Lua plugin, for every Neutrino receiver.
+On neutrino-images with opkg:
+
+```sh
+opkg install neutrino-plugin-dmxcsamonitor_<plugin version>-r0_all.ipk
+```
+
+On all others unpack `neutrino-plugin-dmxcsamonitor_<plugin version>.zip`
+into `/var/tuxbox/plugins`: on the PC and copy its content there by FTP, or on
+the box from `/tmp`:
+
+```sh
+unzip -o /tmp/neutrino-plugin-dmxcsamonitor_<plugin version>.zip -d /var/tuxbox/plugins
+```
+
+Then reload the plugins in Neutrino's service menu, or restart Neutrino; the
+monitor shows up in the plugin list. Its settings take effect with the next
+channel switch and stay for the next load of the module: in the line of
+dmxcsa in `/var/etc/modules.extra` where the module is loaded from there,
+otherwise in `/var/tuxbox/config/dmxcsa.conf`, which the loaders above pass to
+`insmod`.
 
 ## What a Release contains
 
@@ -310,9 +336,11 @@ Each release (tagged by its version, e.g. `2.0-preview3`) provides, per receiver
 | `dmxcsa_<version>_ni_<box>.ipk` | opkg installer for neutrino-images (boxes with opkg) |
 | `dmxcsa-ddt_<box>-<kernel version>.ko` | the module for buildsystem-ddt |
 
-and, for all enigma2 receivers, the [dmxcsa Monitor](plugin/) plugin as
+and the [dmxcsa Monitor](plugin/) plugin: for all enigma2 receivers as
 `enigma2-plugin-extensions-dmxcsamonitor_<plugin version>-r0_all.ipk` and
-`.deb`. A new plugin version replaces these two in the latest release.
+`.deb`, for Neutrino as `neutrino-plugin-dmxcsamonitor_<plugin version>-r0_all.ipk`
+(neutrino-images with opkg) and `.zip`. A new plugin version replaces them in
+the latest release.
 
 Each module is built against that receiver's exact kernel, so it matches the
 running kernel's version magic (and, where the kernel uses it, its symbol

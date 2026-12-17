@@ -1,8 +1,9 @@
 name: plugin
 
-# The dmxcsa Monitor plugin (plugin/) as .ipk and .deb. Its version is
-# VERSION in plugin/monitor.py. The installers go with the modules: they are
-# attached to the latest release, once per version. A push to master whose
+# The dmxcsa Monitor plugin (plugin/) as .ipk and .deb, and its Lua port for
+# Neutrino (plugin-neutrino/) as .ipk for NI and .zip to unpack by hand.
+# Their version is VERSION in plugin/monitor.py. The installers go with the
+# modules: they are attached to the latest release, once per version. A push to master whose
 # version that release does not carry yet replaces the plugin installers
 # there; package.yml starts this workflow for every module release it
 # packages. Any other run only checks that the plugin passes the lint and
@@ -12,12 +13,16 @@ on:
     branches: [master]
     paths:
       - "plugin/**"
+      - "plugin-neutrino/**"
       - "packaging/plugin/**"
+      - "packaging/plugin-neutrino/**"
       - ".github/workflows/plugin.yml"
   pull_request:
     paths:
       - "plugin/**"
+      - "plugin-neutrino/**"
       - "packaging/plugin/**"
+      - "packaging/plugin-neutrino/**"
       - ".github/workflows/plugin.yml"
   workflow_dispatch:
 
@@ -54,6 +59,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       PKG: enigma2-plugin-extensions-dmxcsamonitor
+      NPKG: neutrino-plugin-dmxcsamonitor
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,7 +67,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install packaging tools
-        run: sudo apt-get update && sudo apt-get install -y fakeroot binutils dpkg xz-utils gettext
+        run: sudo apt-get update && sudo apt-get install -y fakeroot binutils dpkg xz-utils gettext lua5.2 zip
 
       - name: Read the version
         run: |
@@ -82,10 +88,10 @@ jobs:
           # are sorted, gzip leaves out name and time, and the modes do not
           # follow the umask
           umask 022
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct -- plugin packaging/plugin)
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct -- plugin plugin-neutrino packaging/plugin packaging/plugin-neutrino)
           TAR="tar --numeric-owner --owner=0 --group=0 --mode=go-w --mtime=@$SOURCE_DATE_EPOCH --sort=name"
           DEST=usr/lib/enigma2/python/Plugins/Extensions/DmxcsaMonitor
-          rm -rf data c w deb out
+          rm -rf data c w deb ndata nc nw out
           mkdir -p "data/$DEST" c w out
 
           # the plugin as it runs on the box, the translations compiled
@@ -103,9 +109,10 @@ jobs:
 
           # ---- ipk (opkg) ----
           $TAR -cf - -C c . | gzip -9n > w/control.tar.gz
-          # files only: on an upgrade opkg tries to unlink the folders of the
-          # old package that the new one lacks, and fails loudly
-          $TAR --no-recursion -cf - -C data $(cd data && find . -type f | sort) | gzip -9n > w/data.tar.gz
+          # the files and the plugin's own folders, which an older opkg does not
+          # create by itself; not the folders of the system above, which opkg
+          # would try to unlink when a later package lacks them
+          $TAR --no-recursion -cf - -C data $(cd data && { find "./$DEST" -type d; find . -type f; } | sort) | gzip -9n > w/data.tar.gz
           echo "2.0" > w/debian-binary
           ( cd w && ar rcD "$GITHUB_WORKSPACE/out/${PKG}_${VER}-r0_all.ipk" debian-binary control.tar.gz data.tar.gz )
 
@@ -115,8 +122,41 @@ jobs:
           cp c/control deb/DEBIAN/control
           fakeroot dpkg-deb -Z xz --build deb "out/${PKG}_${VER}-r0_all.deb"
 
+          # ---- Neutrino: the Lua plugin, its images and its translations ----
+          # NI scans /usr/share/tuxbox/neutrino/plugins, where its packages go;
+          # the .zip is unpacked by hand into /var/tuxbox/plugins (DDT)
+          NDEST=usr/share/tuxbox/neutrino/plugins
+          mkdir -p "ndata/$NDEST/dmxcsamonitor" nc nw
+          sed -e "s/^local VERSION = \".*\"$/local VERSION = \"$VER\"/" plugin-neutrino/dmxcsamonitor.lua > "ndata/$NDEST/dmxcsamonitor.lua"
+          if ! grep -qx "local VERSION = \"$VER\"" "ndata/$NDEST/dmxcsamonitor.lua"; then
+            echo "::error file=plugin-neutrino/dmxcsamonitor.lua::no VERSION found"
+            exit 1
+          fi
+          cp plugin-neutrino/dmxcsamonitor.cfg "ndata/$NDEST/"
+          cp plugin/images/*.png plugin/LICENSE "ndata/$NDEST/dmxcsamonitor/"
+          # the backgrounds opaque: Neutrino blends a translucent image with the
+          # empty screen below, which leaves it transparent
+          cp plugin-neutrino/dmxcsamonitor/*.png "ndata/$NDEST/dmxcsamonitor/"
+          # the translations from the same .po files, as Lua tables
+          python3 plugin-neutrino/locale.py plugin/po "ndata/$NDEST"
+          find "ndata/$NDEST" -name '*.lua' -exec luac5.2 -p {} +
+          find ndata -type d -exec chmod 755 {} +
+          find ndata -type f -exec chmod 644 {} +
+
+          sed -e "s/@VER@/$VER/" packaging/plugin-neutrino/control.in > nc/control
+          $TAR -cf - -C nc . | gzip -9n > nw/control.tar.gz
+          $TAR --no-recursion -cf - -C ndata $(cd ndata && { find "./$NDEST/dmxcsamonitor" -type d; find . -type f; } | sort) | gzip -9n > nw/data.tar.gz
+          echo "2.0" > nw/debian-binary
+          ( cd nw && ar rcD "$GITHUB_WORKSPACE/out/${NPKG}_${VER}-r0_all.ipk" debian-binary control.tar.gz data.tar.gz )
+          # BusyBox unzip wants the sizes in the local headers, which zip
+          # writes for files it reads from disk, not for a stream
+          find ndata -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+          ( cd "ndata/$NDEST" && find dmxcsamonitor.lua dmxcsamonitor.cfg dmxcsamonitor | sort | zip -X -q -9 "$GITHUB_WORKSPACE/out/${NPKG}_${VER}.zip" -@ )
+
           echo "=== built installers ==="; ls -la out
           echo "=== ipk content ==="; tar -tzvf w/data.tar.gz
+          echo "=== Neutrino ipk content ==="; tar -tzvf nw/data.tar.gz
+          echo "=== Neutrino zip content ==="; unzip -l "out/${NPKG}_${VER}.zip"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -125,21 +165,26 @@ jobs:
           retention-days: 7
 
       # Once per version: an installer that is replaced starts its download
-      # count from zero again, so a version the release already carries stays
-      # as it is, even where the plugin changed without a new VERSION.
+      # count from zero again, so one of a version the release already carries
+      # stays as it is, even where the plugin changed without a new VERSION;
+      # only the ones it lacks are added.
       - name: Attach the installers to the latest release
         if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' > assets.txt
-          if grep -qxF "${PKG}_${VER}-r0_all.ipk" assets.txt; then
+          NEW=()
+          for f in out/*; do
+            grep -qxF "$(basename "$f")" assets.txt || NEW+=("$f")
+          done
+          if [ ${#NEW[@]} -eq 0 ]; then
             echo "$TAG already carries the plugin $VER; raise VERSION in plugin/monitor.py to replace it"
             exit 0
           fi
-          gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" "${NEW[@]}" --repo "$GITHUB_REPOSITORY"
           # the installers of the version before go
-          { grep -E "^${PKG}_.*\.(ipk|deb)$" assets.txt || true; } | while read -r n; do
+          { grep -E "^(${PKG}|${NPKG})_.*\.(ipk|deb|zip)$" assets.txt || true; } | while read -r n; do
             [ -e "out/$n" ] && continue
             echo "gone: $n"
             gh release delete-asset "$TAG" "$n" --repo "$GITHUB_REPOSITORY" --yes

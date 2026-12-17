@@ -38,6 +38,6 @@ System and kernel, CPU features (NEON, arch), the relevant kernel config
 DVB core), loaded modules and their vermagic, whether the boot autoload is set
 up (init script, its start link or systemd unit, `modules.dep`, no early loader
 left over - summed up in an `autoload: OK` line), the module's status with its
-last dropouts and late or wrong control words and its parameters, the DVB nodes, which driver serves
+last dropouts and late or wrong control words, its parameters and the `config.softcsa` settings of enigma2, the DVB nodes, which driver serves
 the demux/ca/video/audio nodes, which processes hold the DVB nodes, and the
 installed kernel and libdvbcsa versions.

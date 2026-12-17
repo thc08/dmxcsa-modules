@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.0.2
+
+- SAT>IP on Vu+ receivers: a CSA-ALT channel that comes in over the
+  network (vtuner) has picture and sound again. Since 2.0-preview5 the
+  module recorded the stream itself from the tuner, which such a channel
+  does not come from; there it now takes the driver's stream again. A
+  vtuner is known by the driver having no tuner for it, or, where the
+  driver names one anyway (Solo SE, Solo², Duo², Uno 4K, Solo 4K), by
+  "vtuner" in the tuner's name in `/proc/bus/nim_sockets`, as satipclient
+  sets it.
+- Vu+ Duo, Solo, Uno and Ultimo (kernel 3.9.6): the stream to the decoder
+  is no longer paced. The driver hands it over in blocks longer than the
+  pace's lead, the decoder ran dry again and again and after 5 to 20
+  minutes took nothing more.
+- A driver with demux nodes of their own kind, beside the usual ones (a
+  Solo² clone), no longer keeps the module from loading: such a node is
+  left out and named in the kernel log.
+- `/proc/dmxcsa` has a new `load` line under `clock`: what dmxcsa ran in
+  the last second against all cores of the box, counted as `top` does.
+  "since load" and "this service" still give the share of one core over
+  their span.
+- 32-bit arm: one module carries NEON and the plain 32-bit word and picks
+  NEON when it loads, if CPU and kernel offer it. The second module
+  without NEON is gone.
+- The module builds for kernels from 6.4, for arm64 from 5.16, and for
+  arm64 kernels with preemptible NEON or without kprobes (WeTek Play 2 on
+  kernel 7.3.4).
+
 ## 2.0.1
 
 - Late control words: the playback delay rises the moment a late word is

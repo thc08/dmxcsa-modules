@@ -33,6 +33,7 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/ctype.h>
 #include <linux/kallsyms.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
@@ -979,8 +980,9 @@ struct dpath {
 	struct mutex rd_lock;
 	struct file *tap, *dvr;
 #define NX_UNASKED	-2	/* not set up yet */
+#define NX_VTUNER	-3	/* its frontend is a vtuner, see fe_vtuner() */
 	struct nxtap *nx;	/* the tap from a recpump of our own, see nexus_tap.c */
-	int nx_band;		/* its parser band, -1 = none, NX_UNASKED */
+	int nx_band;		/* its parser band, -1 = none, NX_UNASKED, NX_VTUNER */
 	struct file *stc;	/* the shadow, for clock queries; under stclock */
 	struct pbpath *live;	/* its delay and descramblers */
 	u16 tap_pid[MAX_TAP];
@@ -1858,6 +1860,59 @@ static bool file_text(const char *path, char *b, size_t size)
 	return b[0];
 }
 
+/* whether s holds word, of any case */
+static bool has_word(const char *s, const char *word)
+{
+	size_t i;
+
+	for (; *s; s++) {
+		for (i = 0; word[i] && tolower(s[i]) == tolower(word[i]); i++)
+			;
+		if (!word[i])
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Whether frontend fe is a vtuner (SAT>IP and the like): its stream comes from
+ * a client in userspace, not from a tuner, so it has no parser band a recpump
+ * could record, whatever band the driver names for it. The drivers list it in
+ * /proc/bus/nim_sockets under the name the client gave it, "SAT>IP DVB-S2
+ * VTUNER" from satipclient.
+ */
+#define NIM_SOCKETS_MAX	16384
+static bool fe_vtuner(int fe)
+{
+	char *b, *p, *l;
+	bool vt = false, ret = false;
+	int cur = -1;
+
+	if (fe < 0)
+		return false;
+	b = kmalloc(NIM_SOCKETS_MAX, GFP_KERNEL);
+	if (!b)
+		return false;
+	if (file_text("/proc/bus/nim_sockets", b, NIM_SOCKETS_MAX)) {
+		for (p = b; (l = strsep(&p, "\n")) != NULL && !ret; ) {
+			l = strim(l);
+			/* a socket's frontend is its number, or the one it names */
+			if (!strncmp(l, "NIM Socket ", 11)) {
+				ret = cur == fe && vt;
+				cur = (int)simple_strtol(l + 11, NULL, 10);
+				vt = false;
+			} else if (!strncmp(l, "Name:", 5)) {
+				vt = has_word(l + 5, "vtuner");
+			} else if (!strncmp(l, "Frontend_Device:", 16)) {
+				cur = (int)simple_strtol(strim(l + 16), NULL, 10);
+			}
+		}
+		ret = ret || (cur == fe && vt);
+	}
+	kfree(b);
+	return ret;
+}
+
 /* a number from a small file of a driver, 0 if there is none */
 static unsigned int file_uint(const char *path, unsigned int base)
 {
@@ -2560,27 +2615,38 @@ static bool tap_up(const struct dpath *dp)
 /*
  * On a Broadcom Nexus box the tap is a recpump of our own on the parser band
  * of the node's tuner: the driver's hands over in blocks of up to 376 KB, ours
- * evenly. Under rd_lock; 1 = the tap is there, 0 = no tap for now, -1 = no
- * recpump to be had, the driver's tap then.
+ * evenly. Under rd_lock; 1 = the tap is there, -1 = no recpump to be had,
+ * the driver's tap then.
  */
 static int tap_sync_nx(struct dpath *dp, const u16 *want, int n)
 {
-	int band = nx_band(dp->node, foreign_src[dp->node], dvr_src_base);
+	int src = foreign_src[dp->node];
+	int band = nx_band(dp->node, src, dvr_src_base);
 
+	/* the band a driver names for a vtuner is no tuner's */
+	if (band >= 0 && !dp->nx && fe_vtuner(src))
+		band = NX_VTUNER;
 	if (dp->nx && dp->nx_band != band) {
 		nx_close(dp->nx);
 		dp->nx = NULL;
 	}
 	/* also when it fails, for /proc */
 	WRITE_ONCE(dp->nx_band, band);
+	/* fed from a dvr or a vtuner (SAT>IP), no tuner's band to record */
 	if (band < 0)
-		return 0;
+		return -1;
 	if (!dp->nx) {
 		dp->nx = nx_open(band);
 		if (!dp->nx) {
 			say("demux%d: no recpump on parser band %d, the driver's tap instead",
 			    dp->node, band);
 			return -1;
+		}
+		/* the driver's tap it took over from, a vtuner's before */
+		if (dp->tap) {
+			dmx_call(dp->tap, DMX_STOP, NULL);
+			own_close(dp->tap);
+			dp->tap = NULL;
 		}
 		dp->read_ns = 0;
 		dp->carry_n = 0;
@@ -2630,20 +2696,12 @@ static void tap_sync(struct dpath *dp)
 		mutex_unlock(&dp->rd_lock);
 		return;
 	}
-	/* the recpump switched on or off since: the other kind of tap goes */
-	if (!!dp->nx != nx_usable() && (dp->nx || dp->tap))
+	/* the recpump switched off since: its tap goes; a driver's tap stays
+	 * until a recpump takes over, see tap_sync_nx() */
+	if (dp->nx && !nx_usable())
 		tap_close_locked(dp);
-	if (nx_usable()) {
-		int got = tap_sync_nx(dp, want, n);
-
-		if (got > 0)
-			goto set;
-		if (!got) {
-			tap_close_locked(dp);
-			mutex_unlock(&dp->rd_lock);
-			return;
-		}
-	}
+	if (nx_usable() && tap_sync_nx(dp, want, n) > 0)
+		goto set;
 	if (!dp->tap) {
 		dp->tap = tap_open(dp);
 		if (!dp->tap) {
@@ -3047,6 +3105,7 @@ static void note_source(struct file *f, unsigned long arg)
 }
 
 static void stats_zap(int node);
+static void load_kick(void);
 
 /* fresh: a filter that has never been started on its own node */
 static void path_up(struct dpath *dp, int node, struct decf *fresh)
@@ -3086,6 +3145,7 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	if (!others && !same)
 		stats_zap(node);
 	WRITE_ONCE(dp->node, node);
+	load_kick();
 	WRITE_ONCE(dp->feed_held, false);
 	if (!dp->nx)
 		WRITE_ONCE(dp->nx_band, NX_UNASKED);
@@ -6330,9 +6390,18 @@ static void dvb_unlock(void)
 		mutex_unlock(dvbdev_mtx);
 }
 
+/* a demux node with the functions we hook */
+static bool dmx_usable(const struct dvb_device *d)
+{
+	const struct file_operations *fo = d->fops;
+
+	return d->type == DVB_DEVICE_DEMUX && fo && fops_ioctl(fo) && fo->release && fo->read;
+}
+
 static int hook_dmx(void)
 {
 	struct dvb_adapter *adaps[MAX_ADAPTERS];
+	struct dvb_device *ref = NULL;
 	int i, a, n, ret = 0, nodes = 0;
 	u32 reg = 0, nofile = 0;
 
@@ -6344,6 +6413,22 @@ static int hook_dmx(void)
 		return -ENODEV;
 
 	dvb_lock();
+	/* the demux the others are held against: the lowest node, where the
+	 * driver's own live TV runs */
+	for (a = 0; a < n; a++) {
+		struct dvb_device *d;
+
+		if (adaps[a]->num != adapter)
+			continue;
+		list_for_each_entry(d, &adaps[a]->device_list, list_head)
+			if (dmx_usable(d) && (!ref || d->id < ref->id))
+				ref = d;
+	}
+	if (ref) {
+		dmx_orig = fops_ioctl(ref->fops);
+		dmx_release_orig = ref->fops->release;
+		dmx_read_orig = ref->fops->read;
+	}
 	for (a = 0; a < n; a++) {
 		struct dvb_adapter *adap = adaps[a];
 		struct dvb_device *d;
@@ -6353,17 +6438,19 @@ static int hook_dmx(void)
 		list_for_each_entry(d, &adap->device_list, list_head) {
 			struct file_operations *fo = (struct file_operations *)d->fops;
 
-			if (d->type != DVB_DEVICE_DEMUX || !fo || !fops_ioctl(fo) ||
-			    !fo->release || !fo->read)
+			if (!dmx_usable(d))
 				continue;
-			if (!dmx_orig) {
-				dmx_orig = fops_ioctl(fo);
-				dmx_release_orig = fo->release;
-				dmx_read_orig = fo->read;
-			} else if (fops_ioctl(fo) != dmx_orig ||
-				   fo->release != dmx_release_orig ||
-				   fo->read != dmx_read_orig) {
-				ret = -EINVAL;	/* not all the same demux */
+			/* a node of other functions, an extra one some drivers
+			 * add: left out, as a node without a device file */
+			if (fops_ioctl(fo) != dmx_orig || fo->release != dmx_release_orig ||
+			    fo->read != dmx_read_orig) {
+				say("demux%d runs other functions (ioctl %ps, read %ps, release %ps), it is left out",
+				    d->id, fops_ioctl(fo), fo->read, fo->release);
+				if (d->id < MAX_NODES) {
+					nodes = max_t(int, nodes, d->id + 1);
+					reg |= 1U << d->id;
+				}
+				continue;
 			}
 			/* never install twice on one table - that cost us
 			 * four oopses */
@@ -7007,6 +7094,46 @@ static u64 threads_ns(struct task_struct *const *t)
 	return ns;
 }
 
+/*
+ * The load of the last second for the status page: once a second the time
+ * our threads ran against the time all online cores had, as the cpu line of
+ * /proc/stat counts the box. Only while a path runs: a path coming up starts
+ * it, and with the last one gone the load is 0 and nothing ticks.
+ */
+static void load_work_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(load_dwork, load_work_fn);
+static u64 tick_ns, load_worker_ns, load_reader_ns;	/* at the last tick */
+static u32 load_worker, load_reader;	/* tenths of a percent, the last second */
+static bool load_stop;
+
+static void load_work_fn(struct work_struct *w)
+{
+	u64 now = now_ns();
+	u64 wk = threads_ns(worker), rd = threads_ns(reader);
+	u64 all = (now - tick_ns) * num_online_cpus();
+	bool running = false;
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if (READ_ONCE(paths[i].node) >= 0)
+			running = true;
+	if (!running) {
+		WRITE_ONCE(load_worker, 0);
+		WRITE_ONCE(load_reader, 0);
+		tick_ns = 0;
+		return;
+	}
+	if (tick_ns && all) {
+		WRITE_ONCE(load_worker, (u32)div64_u64((wk - load_worker_ns) * 1000, all));
+		WRITE_ONCE(load_reader, (u32)div64_u64((rd - load_reader_ns) * 1000, all));
+	}
+	tick_ns = now;
+	load_worker_ns = wk;
+	load_reader_ns = rd;
+	if (!READ_ONCE(load_stop))
+		queue_delayed_work(system_long_wq, &load_dwork, HZ);
+}
+
 static void stats_take(struct stats *s)
 {
 	s->reads = st_reads;
@@ -7128,6 +7255,23 @@ static void show_fixed_clock(struct seq_file *m)
 		seq_printf(m, "%u MHz (no scaling)", khz / 1000);
 	else
 		seq_puts(m, "no cpu frequency scaling");
+}
+
+/* a path came up: tick, if not ticking yet */
+static void load_kick(void)
+{
+	if (!READ_ONCE(load_stop))
+		queue_delayed_work(system_long_wq, &load_dwork, 0);
+}
+
+static void show_load(struct seq_file *m)
+{
+	u32 w = READ_ONCE(load_worker), r = READ_ONCE(load_reader), t = w + r;
+	unsigned int cores = num_online_cpus();
+
+	label(m, "load");
+	seq_printf(m, "%u.%u %% of %u core%s (worker %u.%u, tap reader %u.%u)\n",
+		   t / 10, t % 10, cores, cores == 1 ? "" : "s", w / 10, w % 10, r / 10, r % 10);
 }
 
 static void show_cpufreq(struct seq_file *m)
@@ -7273,6 +7417,20 @@ static const char *tap_kind_now(void)
 	return tap_as_recording ? "recording" : "demux";
 }
 
+/* why a node runs on the driver's tap where the box has recpumps */
+static const char *nx_why(int band)
+{
+	if (!nx_usable())
+		return NULL;
+	if (band == NX_VTUNER)
+		return "from a vtuner";
+	if (band == -1)
+		return "no parser band";
+	if (band >= 0)
+		return "recpump refused";
+	return NULL;
+}
+
 static void show_tap_kind(struct seq_file *m, const struct dpath *dp, bool more)
 {
 	int band = READ_ONCE(dp->nx_band);
@@ -7285,14 +7443,20 @@ static void show_tap_kind(struct seq_file *m, const struct dpath *dp, bool more)
 		seq_puts(m, ", continuous");
 	} else if (READ_ONCE(dp->tap)) {
 		const char *how = dp->tap_rec ? "recording" : "demux";
+		const char *why = nx_why(band);
 
 		if (tap_blocky && pace_on) {
-			seq_printf(m, TAP_KIND "demux%d (%s), blocks", "paced", dp->node, how);
+			seq_printf(m, TAP_KIND "demux%d (%s)", "paced", dp->node, how);
+			if (why)
+				seq_printf(m, ", %s", why);
+			seq_puts(m, ", blocks");
 			if (gap >= 0)
 				seq_printf(m, " up to %d ms apart", gap);
 			return;
 		}
 		seq_printf(m, TAP_KIND "demux%d", how, dp->node);
+		if (why)
+			seq_printf(m, ", %s", why);
 		if (dp->tap_rec && tap_why)
 			seq_printf(m, ", %s", tap_why);
 		if (tap_blocky) {
@@ -7311,6 +7475,8 @@ static void show_tap_kind(struct seq_file *m, const struct dpath *dp, bool more)
 			seq_printf(m, "recpump on parser band %d refused", band);
 		else if (band == -1)
 			seq_printf(m, "no parser band for demux%d", dp->node);
+		else if (band == NX_VTUNER)
+			seq_printf(m, "demux%d runs from a vtuner", dp->node);
 		else
 			seq_printf(m, "demux%d not set up yet", dp->node);
 	}
@@ -7757,6 +7923,7 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, ", prebuffer %d ms", clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS));
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
 	show_cpufreq(m);
+	show_load(m);
 
 	show_since_load(m);
 
@@ -8233,6 +8400,8 @@ static void __exit dmxcsa_exit(void)
 {
 	int i;
 
+	WRITE_ONCE(load_stop, true);
+	cancel_delayed_work_sync(&load_dwork);
 	stm_pti_exit();
 	unhook_ca_nodes();
 	unhook_fcc();

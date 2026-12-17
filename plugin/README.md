@@ -15,6 +15,11 @@ DreamOS. The installers (`.ipk`, and `.deb` for DreamOS) come with the latest
 release of the modules; the version is `VERSION` in `monitor.py`, and a new
 one is attached there when it reaches `master`.
 
+[`plugin-neutrino/`](../plugin-neutrino/) holds a Lua port for Neutrino with
+the same look and translations; see the main README for its installation. It
+runs only while it is open, so it has no CW notifications and does not set
+the module after a reload.
+
 ## Author
 
 Written by [keggy6893](https://github.com/keggy6893), first published in

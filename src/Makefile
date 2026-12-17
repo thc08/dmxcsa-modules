@@ -69,6 +69,13 @@ pace-dm7020hd := 0
 pace-dm7020hdv2 := 0
 pace-dm800se := 0
 pace-dm800sev2 := 0
+# Vu+ on kernel 3.9.6 (Duo, Solo, Uno, Ultimo): one driver module per chip and
+# no recpump, its tap comes in blocks longer than the pace's lead; the decoder
+# ran dry again and again and stopped taking anything after 5-20 minutes
+pace-vuduo := 0
+pace-vusolo := 0
+pace-vuuno := 0
+pace-vuultimo := 0
 # Xcore osmini: only the last demux node leads to the decoder, where
 # userspace plays back too; osminiplus has the same chip and driver release
 shadow-osmini := last
@@ -238,10 +245,17 @@ NEON_OBJS := csa_kernel.o \
 # below the module on newer ones (5.15 already); both are set
 neon-var = $(sort $(notdir $(o)) $(o))
 
+# The 32-bit arm kernel builds soft-float as a rule, a few (Coolstream on
+# 3.10) hard-float; the NEON objects take the kernel's way of passing floats,
+# or they do not link with the rest
+ifeq ($(ARCH),arm)
+  neon-abi := $(if $(shell echo | $(CC) $(KBUILD_CPPFLAGS) $(KBUILD_CFLAGS) -dM -E -x c - 2>/dev/null | grep -w __ARM_PCS_VFP),hard,softfp)
+endif
+
 ifeq ($(DMXCSA_SIMD),dual)
   # each half its word, and the NEON half the flags of the neon build below
   ccflags-y += -DDMXCSA_DUAL
-  CFLAGS_csa_neon_part.o += -DDVBCSA_USE_NEON -mfpu=neon -mfloat-abi=softfp $(CC_FLAGS_FPU)
+  CFLAGS_csa_neon_part.o += -DDVBCSA_USE_NEON -mfpu=neon -mfloat-abi=$(neon-abi) $(CC_FLAGS_FPU)
   CFLAGS_csa_uint32_part.o += -DDVBCSA_USE_UINT32
 else ifeq ($(DMXCSA_SIMD),neon)
   ccflags-y += -DDVBCSA_USE_NEON
@@ -251,7 +265,7 @@ else ifeq ($(DMXCSA_SIMD),neon)
     # softfp keeps the soft-float calling convention (fp values in core regs,
     # ABI-compatible with the kernel) but lets these objects emit NEON inside
     # kernel_neon_begin()/end(). The per-object flag wins over the kernel's.
-    $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_$(v) += -mfpu=neon -mfloat-abi=softfp)))
+    $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_$(v) += -mfpu=neon -mfloat-abi=$(neon-abi))))
     # From 5.16 on the kernel no longer has the compiler's own headers in the
     # path; it hands them over for NEON code as CC_FLAGS_FPU (empty before).
     $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_$(v) += $(CC_FLAGS_FPU))))
