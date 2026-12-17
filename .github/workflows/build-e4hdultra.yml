@@ -1,0 +1,106 @@
+name: Build e4hdultra (Neutrino)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - work-dmxcsa
+      - master-next
+    paths:
+      - 'src/**'
+      - 'recipes/**'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BOXMODEL: e4hdultra
+
+    steps:
+      - name: Checkout your fork (with submodules)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+          submodules: recursive
+
+      - name: Checkout ni-buildsystem
+        uses: actions/checkout@v4
+        with:
+          repository: neutrino-images/ni-buildsystem
+          path: ni-buildsystem
+
+      - name: Install buildsystem dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git subversion mercurial cvs wget curl \
+            gawk bison flex texinfo gettext autopoint libtool libtool-bin \
+            autoconf automake pkg-config cmake unzip zip bzip2 xz-utils \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libssl-dev \
+            python3 python3-dev bc cpio rsync help2man gtk-doc-tools
+
+      - name: Cache NI toolchain & downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ni-buildsystem/cross
+            ni-buildsystem/download
+          key: ni-toolchain-${{ env.BOXMODEL }}-v1
+      - name: Pre-fetch U-Boot archive
+        run: |
+          DEST="ni-buildsystem/download/u-boot-2021.04.tar.bz2"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          mkdir -p "$(dirname "$DEST")"
+          if [ -f "$DEST" ] && ! bzip2 -t "$DEST" 2>/dev/null; then
+            rm -f "$DEST"
+          fi
+          if [ ! -f "$DEST" ]; then
+            curl -fL "https://codeload.github.com/u-boot/u-boot/tar.gz/refs/tags/v2021.04" -o "$TMPDIR/u-boot.tar.gz"
+            tar -xzf "$TMPDIR/u-boot.tar.gz" -C "$TMPDIR"
+            tar -tzf "$TMPDIR/u-boot.tar.gz" > "$TMPDIR/entries.txt"
+            EXTRACTED_DIR="$(sed -n '1p' "$TMPDIR/entries.txt")"
+            EXTRACTED_DIR="${EXTRACTED_DIR%/}"
+            if [ "$EXTRACTED_DIR" != "u-boot-2021.04" ]; then
+              mv "$TMPDIR/$EXTRACTED_DIR" "$TMPDIR/u-boot-2021.04"
+            fi
+            tar -cjf "$DEST" -C "$TMPDIR" u-boot-2021.04
+            bzip2 -t "$DEST"
+          fi
+
+      - name: Configure ni-buildsystem to use this fork
+        run: |
+          OWNER="${{ github.repository_owner }}"
+          SHA="${{ github.sha }}"
+          mkdir -p ni-buildsystem/package/dmxcsa
+          cp fork/recipes/neutrino/ni/dmxcsa.mk ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|DMXCSA_SITE = .*|DMXCSA_SITE = https://github.com/${OWNER}|" ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|DMXCSA_VERSION = .*|DMXCSA_VERSION = ${SHA}|" ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|origin/master|${SHA}|g" ni-buildsystem/package/dmxcsa/dmxcsa.mk
+          sed -i "s|ZLIB_VERSION = .*|ZLIB_VERSION = 1.3.1|" ni-buildsystem/package/zlib/zlib.mk
+          sed -i "s|ZLIB_SITE = .*|ZLIB_SITE = https://github.com/madler/zlib/releases/download/v\$(ZLIB_VERSION)|" ni-buildsystem/package/zlib/zlib.mk
+
+      - name: Build toolchain, kernel & dmxcsa.ko
+        working-directory: ni-buildsystem
+        run: |
+          mkdir -p .build .deps .files-list .log staging
+          mkdir -p root/var/update
+          make BOXMODEL=${{ env.BOXMODEL }} host-u-boot
+          make BOXMODEL=${{ env.BOXMODEL }} host-kmod
+          make BOXMODEL=${{ env.BOXMODEL }} crosstool-ng
+          make BOXMODEL=${{ env.BOXMODEL }} dmxcsa
+
+      - name: Prepare output module
+        run: |
+          mkdir -p out
+          KO=$(ls -t ni-buildsystem/root/lib/modules/*/extra/dmxcsa.ko | head -1)
+          VER=$(strings "$KO" | grep -m1 '^vermagic=' | cut -d= -f2- | cut -d' ' -f1)
+          strings "$KO" | grep -m1 '^vermagic='
+          cp "$KO" "out/dmxcsa-ni_${{ env.BOXMODEL }}-${VER}.ko"
+          ls -lh out/
+
+      - name: Upload dmxcsa.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmxcsa-ni-e4hdultra
+          path: out/*.ko
