@@ -36,7 +36,7 @@ jobs:
             gawk bison flex texinfo gettext autopoint libtool libtool-bin \
             autoconf automake pkg-config cmake unzip zip bzip2 xz-utils \
             zlib1g-dev libncurses5-dev libncursesw5-dev libssl-dev \
-            python3 python3-dev bc cpio rsync help2man
+            python3 python3-dev bc cpio rsync help2man gtk-doc-tools
 
       - name: Cache NI toolchain & downloads
         uses: actions/cache@v4
