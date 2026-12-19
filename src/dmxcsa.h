@@ -5,7 +5,7 @@
 #ifndef DMXCSA_H
 #define DMXCSA_H
 
-#define DMXCSA_VERSION	"2.1.0-next2"
+#define DMXCSA_VERSION	"2.2.0-next1"
 
 #include <linux/types.h>
 #include <linux/compiler.h>
@@ -364,6 +364,7 @@ struct line {
 	u64 bytes_in, chunks, dropped;
 	unsigned int skips;		/* log rate limit */
 	u64 out_ns;			/* when what was taken last had arrived */
+	u64 out_end_ns;			/* and its last chunk */
 	int held_ms;			/* how far it may fall behind on top, held */
 };
 
@@ -404,6 +405,12 @@ struct engine *engine_new(int slot);
 void engine_free(struct engine *e);
 /* at unload, once no engine is left */
 void engine_exit(void);
+/* what one descrambler counted since it was made, see outputs_show() */
+struct engine_count {
+	u64 scrambled, descrambled, nokey, pes_ok, pes_bad;
+	u64 cw[2];			/* words taken in, even and odd */
+};
+void engine_count_add(const struct engine *e, struct engine_count *sum);
 /* keep_unopened: towards a decoder a period nothing opens stays marked as it
  * came, so the decoder skips it; a file wants the hole blanked. */
 void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopened);
@@ -427,6 +434,8 @@ bool engine_look(struct engine *e, struct look *k, const u8 *pkt);
 /* Wait no longer: for this period, or, the parity having changed in stray
  * packets only, for those due up to until_ns. */
 void engine_pass(struct engine *e, u64 until_ns);
+/* The word in force opened the period coming out. */
+bool engine_open(const struct engine *e);
 /* When the word waited for came, 0 when none did, and its parity. */
 u64 engine_waited(const struct engine *e, int *parity);
 /* The period waited for began at due_ns and goes on further ahead: what lies
@@ -461,6 +470,17 @@ struct stm_mark {
 unsigned long dmxcsa_ksym(const char *name);
 struct module *dmxcsa_module_at(unsigned long addr);
 
+/* playpump.c */
+struct file;
+#ifdef DMXCSA_PLAYPUMP_LOCK
+ssize_t playpump_write(struct file *f, const char *b, size_t n);
+#else
+static inline ssize_t playpump_write(struct file *f, const char *b, size_t n)
+{
+	return -ENODEV;
+}
+#endif
+
 /* the tap from a nexus recpump of our own, see nexus_tap.c */
 struct nxtap;
 #ifndef __sh__
@@ -473,7 +493,10 @@ enum nx_fn {
 struct module *nx_find(unsigned long *fn, bool tell);
 int nx_init(void);
 void nx_exit(void);
+struct dvb_device;
+void nx_demux(struct dvb_device *d);
 bool nx_usable(void);
+bool nx_sound_short(void);
 int nx_band(int node, int src, int dvr_base);
 struct nxtap *nx_open(int band);
 void nx_close(struct nxtap *t);
@@ -483,7 +506,9 @@ void nx_clock(struct module *drv);
 #else
 static inline int nx_init(void) { return 0; }
 static inline void nx_exit(void) { }
+static inline void nx_demux(struct dvb_device *d) { }
 static inline bool nx_usable(void) { return false; }
+static inline bool nx_sound_short(void) { return false; }
 static inline int nx_band(int node, int src, int dvr_base) { return -1; }
 static inline struct nxtap *nx_open(int band) { return NULL; }
 static inline void nx_close(struct nxtap *t) { }

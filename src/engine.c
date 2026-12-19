@@ -84,6 +84,7 @@ struct engine {
 	bool held;			/* it is waited for */
 	u64 held_word_ns;		/* when the word it waited for came */
 	bool skipped;			/* a part of the stream was left out */
+	struct engine_count n;		/* since it was made */
 
 	struct dvbcsa_bs_key_s *scratch;	/* for trying a key on one packet */
 	u8 *orig;			/* debug: pes start payloads as they came, per batch place */
@@ -264,6 +265,19 @@ struct engine *engine_new(int slot)
 	/* not taken in yet: whatever the slot holds is new to us */
 	e->epoch = slots[slot].epoch - 1;
 	return e;
+}
+
+void engine_count_add(const struct engine *e, struct engine_count *sum)
+{
+	if (!e)
+		return;
+	sum->scrambled += e->n.scrambled;
+	sum->descrambled += e->n.descrambled;
+	sum->nokey += e->n.nokey;
+	sum->pes_ok += e->n.pes_ok;
+	sum->pes_bad += e->n.pes_bad;
+	sum->cw[0] += e->n.cw[0];
+	sum->cw[1] += e->n.cw[1];
 }
 
 void engine_free(struct engine *e)
@@ -459,8 +473,10 @@ static void take_words(struct engine *e, struct slot *s)
 		if (e->seen_gen[p] == gen[p])
 			continue;
 		e->seen_gen[p] = gen[p];
-		if (have[p])
+		if (have[p]) {
 			set_key(e, p, s->ecm_mode, cw[p], arrived[p]);
+			e->n.cw[p]++;
+		}
 	}
 	retable(e, s->ecm_mode);
 }
@@ -633,7 +649,7 @@ static void bad_tell(struct engine *e, const struct slot *s, int p, const u8 *hd
 		if (!opens[0])
 			snprintf(opens, sizeof(opens), " none");
 	}
-	pr_info("dmxcsa: %s: bad pes start: pid %04x %s, word in force %lld ms old%s, slot's newest %u ms old%s; output in %s period for %lld ms (this parity's began %lld ms ago), turning %d/%u, opened %d, waiting %d; opens with:%s; bytes %02x %02x %02x %02x\n",
+	pr_info("dmxcsa: %s: bad pes start: pid %04X %s, word in force %lld ms old%s, slot's newest %u ms old%s; output in %s period for %lld ms (this parity's began %lld ms ago), turning %d/%u, opened %d, waiting %d; opens with:%s; bytes %02X %02X %02X %02X\n",
 		e->dec ? "decoder" : "reader", ts_pid(hdr), p ? "odd" : "even",
 		ms_ago(st->cw_ns, now), st->live ? "" : " (none)",
 		jiffies_to_msecs(jiffies - jif),
@@ -654,8 +670,10 @@ static void pes_judge(struct engine *e, const struct slot *s, int p, const u8 *h
 		return;
 	if (q[0] == 0 && q[1] == 0 && q[2] == 1) {
 		st_pes_ok++;
+		e->n.pes_ok++;
 	} else {
 		st_pes_bad++;
+		e->n.pes_bad++;
 		if (debug)
 			bad_tell(e, s, p, hdr, q, orig, len);
 	}
@@ -686,6 +704,7 @@ static void flush(struct engine *e, struct slot *s, int p)
 	cost_lanes += n;
 	s->pkts_done += n;
 	st_descrambled += n;
+	e->n.descrambled += n;
 
 	for (i = 0; i < n; i++) {
 		struct memo *m = memo ? memo_at(e->memo_ref[p][i]) : NULL;
@@ -786,12 +805,12 @@ static void find_table(struct engine *e, struct slot *s, const u8 *pkt, int off,
 		s->probe_next = (s->probe_next + i) % N_ECM_MODES;
 		spin_unlock_irqrestore(&slotlock, flags);
 		retable(e, mode);
-		say("key table found: ecm_mode=0x%02x (after %u attempt%s)",
+		say("key table found: ecm_mode=0x%02X (after %u attempt%s)",
 		    mode, i + 1, i ? "s" : "");
 		return;
 	}
 	if (debug)
-		say("no key table opens pid %04x yet", ts_pid(pkt));
+		say("no key table opens pid %04X yet", ts_pid(pkt));
 }
 
 /* the register in force has to prove itself on the first judgable payload of
@@ -884,7 +903,7 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 	if (bad)
 		dmxcsa_event(DMXCSA_EV_BADCW, slot_dmx(s));
 	if (bad && (++e->bad_reports <= 20 || !(e->bad_reports % 100)))
-		say("%s cw does not open this period, pid %04x", name, pid);
+		say("%s cw does not open this period, pid %04X", name, pid);
 }
 
 /* the parity of a packet that is the slot's to descramble, -1 for any other */
@@ -951,6 +970,11 @@ size_t engine_gate(struct engine *e, const u8 *data, size_t len, u64 due_ns)
 		return len;
 	}
 	return len;
+}
+
+bool engine_open(const struct engine *e)
+{
+	return e->cur_parity >= 0 && e->ps[e->cur_parity].opened;
 }
 
 bool engine_look(struct engine *e, struct look *k, const u8 *pkt)
@@ -1039,6 +1063,7 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 		full = (pkt[3] & 0x10) && off < TS_LEN;
 		if (full) {
 			st_scrambled++;
+			e->n.scrambled++;
 			s->pkts_in++;
 		}
 
@@ -1074,8 +1099,10 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 		} else if (!st->live || st->run_dead) {
 			/* nothing opens this period; the marking is what lets the
 			 * decoder skip it, blanking is for a file */
-			if (full)
+			if (full) {
 				st_nokey++;
+				e->n.nokey++;
+			}
 			if (!keep_unopened)
 				discard_payload(pkt);
 		} else if (off >= TS_LEN) {
@@ -1086,6 +1113,7 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 				st_memo_hit++;
 				s->pkts_done++;
 				st_descrambled++;
+				e->n.descrambled++;
 				pes_judge(e, s, parity, pkt, pkt + off, NULL, 0);
 				continue;
 			}

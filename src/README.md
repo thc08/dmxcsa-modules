@@ -138,6 +138,15 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   while the sound is MPEG, whose Broadcom decoders run dry on large writes.
   Not while the pace runs: the tap's blocks come due whole, and the rest of
   one kept back came out as a late block of its own.
+- **Where the sound decoder has next to nothing in hand, the batch is opened
+  ahead of its time.** The gfutures drivers for Broadcom ARM chips (hd51, e4hd
+  and their kin) decode AC3 passed through with two frames or less in hand and
+  skip one each time they are used up, which writes of 32 KB did. Writes of
+  4 KB kept it fed, at twice the cpu for batches three quarters empty. So the
+  stream is opened in full batches while it waits out the delay, as long as the
+  word in force opens it, and goes out in pieces of 16 packets as they come due.
+  With the delay off, 4 KB go out. The `feed_steady` switch turns it off there
+  and on elsewhere.
 - **On big and little cores the workers keep to the big ones.** Left to
   itself, the scheduler put them on the little cores, where a batch took twice
   as long. The little cores are known by their part numbers.
@@ -289,9 +298,16 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   shape (`src/nexus_find.c`), against the same Nexus of the vuuno4k that
   names them, and the parser band is again the demux node's number. On an
   E4HD Ultra the tap came in blocks of 188 KB up to 331 ms apart before, now
-  evenly with at most 11 KB waiting. Where the functions are not found, the
-  driver hands the tap over in blocks as before, and the pace spreads them
-  out.
+  evenly with at most 11 KB waiting. The Xtrend et5x00, et6x00 and et9x00
+  carry an older Nexus within their driver module, whose recpump is looked for
+  the same way (`recpump-<box>` in `src/Makefile`). Where the functions are not
+  found, the driver hands the tap over in blocks as before, and the pace
+  spreads them out.
+- **The playback pump of the et5x00, et6x00 and et9x00 is fed under both its
+  locks** (`src/playpump.c`, `playpump-lock-<box>` in `src/Makefile`). Their
+  driver writes to the pump under one lock, while its scheduler counts off what
+  has been played under another. Where the two met, the pump lost count, took
+  itself for full some minutes later and the picture stood still for good.
 - **The tap's buffer stays at 2048 KB.** Some drivers throw away a block the
   tap has no room for (a Gigablue went silent below about 200 KB).
   `tap-kb-<box>` in `src/Makefile` is left for a box that needs another size.
@@ -323,6 +339,8 @@ belong in the build matrix, not in the sources:
 | `-DDMXCSA_SHADOW_LAST` | for boxes whose driver leads only the last demux node to its decoder: the shadow is that node (see the `shadow` switch). |
 | `-DDMXCSA_RELINK=1` | for drivers that leave a freed pid channel on old keys (see the `relink` switch). |
 | `-DDMXCSA_TAP_RECORDING` | for boxes whose driver feeds only a tap set up like a recording's (see the `tap_recording` switch); `tap-rec-<box>` in `src/Makefile`. |
+| `-DDMXCSA_RECPUMP` | for boxes with the older Nexus within their driver module, whose recpump is then looked for; `recpump-<box>` in `src/Makefile`. |
+| `-DDMXCSA_PLAYPUMP_LOCK` | for boxes whose playback pump loses count without its scheduler's lock held; `playpump-lock-<box>` in `src/Makefile`. |
 | `-DDMXCSA_FEED_BIG`, `-DDMXCSA_FEED_WAIT_MS=<ms>` | set by `src/Makefile` for the families whose decoders take large writes, HiSilicon and Amlogic; what has come due goes to the decoder once 32 KB are there (4 KB while the sound is MPEG), 64 KB in these families, or after 100 ms at the latest; HiSilicon waits 20 ms, as its sound otherwise comes about 100 ms ahead of its time on some services. |
 | `-DDMXCSA_SOFTDEP='"demux …"'` | the dvb driver module(s) to load before this one, as the `MODULE_SOFTDEP` pre-dependency. Default `"demux"`; where the driver is a separate module, name it too so the load order holds. |
 
@@ -520,6 +538,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, 0 where a decoder does not take it (`pace-<box>` in `src/Makefile`: et5x00, et6x00, et9x00, dm500hd, dm500hdv2, dm7020hd, dm7020hdv2, dm800se, dm800sev2) (writable) |
 | `fcc_ahead` | 1 reads the csa-alt services a fast channel change device keeps ready along, for the picture to come at once, 0 begins with the channel change, for testing. Defaults to 1 (writable) |
 | `recpump` | 1 reads the tap from a recpump of our own where the driver has the Nexus api, exported or found by its shape, 0 leaves it to the driver as on a box that has not, for testing; from the next channel change. Defaults to 1 (writable) |
+| `feed_steady` | 1 descrambles the decoder's stream ahead of its time, in full batches while it waits out the delay, and hands it over in many small pieces; while a late word is waited for, the decoders are paused through their owner's files and go on once they stood as long as the delay was raised by; 0 gathers what has come due, as on most receivers; -1 (default) is 1 where the decoder needs it, the ARM drivers whose Nexus is found by its shape, else 0. Not used while the pace runs; with the delay off, 4 KB go out at a time, at more cpu. Read when a service starts (writable) |
 | `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048 (`tap-kb-<box>` in `src/Makefile` for another per box). A Vu+ driver hands over no more than the tap has room for, other drivers throw away a block that does not fit (writable) |
 | `tap_recording` | 1 sets the tap up the way a recording sets its own up, for drivers that feed only such a tap; a running tap is set up anew at once. Defaults to 0, 1 on u57 boxes (`tap-rec-<box>` in `src/Makefile`) (writable) |
 | `relink` | 1 links csa-alt pids to their slot and takes them back after every filter start, for drivers that leave a freed pid channel on old keys. Defaults to 1 on Dreamboxes other than DreamOne and DreamTwo, 0 elsewhere (`relink-<box>` in `src/Makefile`) (writable) |

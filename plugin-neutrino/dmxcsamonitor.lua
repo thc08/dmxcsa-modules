@@ -2,11 +2,12 @@
 -- Port of the Enigma2 plugin by keggy6893 (plugin/monitor.py), same layout,
 -- same images, same evaluation. Prototype.
 
-local VERSION = "1.0.7"
+local VERSION = "1.1.0"
 local INTERVAL = 1.0 -- seconds between two readings
 
 local PROC = "/proc/dmxcsa"
 local MODULE = "/sys/module/dmxcsa"
+local PATHS = MODULE .. "/outputs" -- a line for each path the module runs, missing in modules before 2.1
 local PARAMETERS = MODULE .. "/parameters"
 local TEST = PARAMETERS .. "/test_cw" -- a test for the next key: "bad" or a number of ms, empty once the module has done it
 local CONFIG = "/var/tuxbox/config/dmxcsa.conf" -- the settings, the init script of the NI package loads the module with them
@@ -199,16 +200,6 @@ local function serviceBlock(text) -- the "this service:" line and the indented l
 	return text:sub(start, stop - 1), start
 end
 
-local function lastLine(path)
-	local lines = readLines(path)
-	for index = #lines, 1, -1 do
-		if trim(lines[index]) ~= "" then
-			return trim(lines[index])
-		end
-	end
-	return ""
-end
-
 local function parse(text)
 	local status = { enabled = false, active = false, source = "", target = "", delay = "", delayMs = "", algo = "", keys = "", video = "", cpu = nil }
 	for _, counter in ipairs(COUNTERS) do
@@ -237,6 +228,10 @@ local function parse(text)
 	end
 	local full = text
 	local service, serviceStart = serviceBlock(text)
+	status.shadows = {}
+	for source, shadow in (service:match("^\n([^\n]*)") or ""):gmatch("(demux%d+)%s*%->%s*(demux%d+)") do
+		status.shadows[source] = shadow
+	end
 	local load = ("\n" .. text):match("\n%s*load%s+(%d+%.?%d*)%s*%%")
 	local cpu = (service:match("^\n([^\n]*)") or ""):match("cpu%s+(%d+%.?%d*)%s*%%%s*of a core")
 	if load then -- the module's share of all cores in the last second
@@ -288,7 +283,16 @@ local function parse(text)
 	end
 	-- snapshots only compare when their counters come from the same section
 	status.sections = table.concat({ tostring(sections[1]), tostring(sections[2]), tostring(sections[3]), tostring(sections[4]) }, ",")
-	local delayMs, rest = text:match("\n%s*delay%s+(%d+)%s*ms([^\n]*)")
+	-- with more than one node each has a line of its own, "delay  demux1: 100 ms (automatic)"
+	local delayMs, rest
+	for node, ms, tail in text:gmatch("\n%s*delay%s+(demux%d+):%s*(%d+)%s*ms([^\n]*)") do
+		if not delayMs or node == status.source then
+			delayMs, rest = ms, tail
+		end
+	end
+	if not delayMs then
+		delayMs, rest = text:match("\n%s*delay%s+(%d+)%s*ms([^\n]*)")
+	end
 	if delayMs then -- a fixed delay has no "(automatic)"
 		status.delayMs = delayMs
 		status.delay = trim(rest:match("^%s*%(([^)]+)%)") or "fixed")
@@ -327,12 +331,126 @@ local function readStatus()
 	local text = readFile(PROC)
 	local status = text and parse(text)
 	if status then
-		status.events = lastLine(MODULE .. "/latecw") .. "|" .. lastLine(MODULE .. "/badcw")
+		status.eventLines = {}
+		for index, name in ipairs({ "latecw", "badcw" }) do
+			local lines = {}
+			for _, line in ipairs(readLines(MODULE .. "/" .. name)) do
+				if trim(line) ~= "" then
+					lines[#lines + 1] = trim(line)
+				end
+			end
+			status.eventLines[index] = lines
+		end
+		status.events = (status.eventLines[1][#status.eventLines[1]] or "") .. "|" .. (status.eventLines[2][#status.eventLines[2]] or "")
 	end
 	return status
 end
 
--- reader and ECM time from the ecm.info of the softcam
+-- a table for each path the module runs, nil for a module without the file
+local function readPaths()
+	local text = readFile(PATHS)
+	if not text then
+		return nil
+	end
+	local paths = {}
+	for line in text:gmatch("[^\n]+") do
+		local node, rest = line:match("^(demux%d+)%s*(.*)$")
+		if node then
+			local path = { node = node }
+			for key, value in rest:gmatch("(%w+)=(%S+)") do
+				path[key] = value
+			end
+			paths[#paths + 1] = path
+		end
+	end
+	return paths
+end
+
+local function number(path, key)
+	return tonumber(path[key] or "0") or 0
+end
+
+local function copy(status)
+	local result = {}
+	for key, value in pairs(status) do
+		result[key] = value
+	end
+	return result
+end
+
+-- the last late and wrong CW of this path, of any path when the module does not tell the path
+local function pathEvents(status, path)
+	local node, sid = path.node:sub(6), number(path, "sid")
+	local result = {}
+	for index, lines in ipairs(status.eventLines) do
+		local told, last = false, ""
+		for _, line in ipairs(lines) do
+			if line:find(" demux=", 1, true) then
+				told = true
+			end
+		end
+		for _, line in ipairs(lines) do
+			if not told or (line:match("demux=(%d+)") == node and (tonumber(line:match("sid=(%S+)") or "0") or 0) == sid) then
+				last = line
+			end
+		end
+		result[index] = last
+	end
+	return table.concat(result, "|")
+end
+
+-- the status of the module with the numbers of one path, which run since it came up
+local function pathStatus(status, path, shadows)
+	local result = copy(status)
+	result.active = true
+	result.source = path.node
+	result.target = shadows[path.node] or ""
+	result.scrambled = number(path, "scrambled")
+	result.descrambled = number(path, "descrambled")
+	result.noKey = number(path, "nokey")
+	result.pesBad = number(path, "pesbad")
+	result.writeErrors = number(path, "werrs")
+	result.dropped = number(path, "dropped")
+	result.writes = number(path, "bytes") -- stands still while the module holds the path for a late CW
+	local keys = {}
+	if number(path, "even") > 0 then
+		keys[#keys + 1] = "even"
+	end
+	if number(path, "odd") > 0 then
+		keys[#keys + 1] = "odd"
+	end
+	result.keys = table.concat(keys, " ")
+	result.sections = "path"
+	result.events = pathEvents(status, path)
+	local delay = number(path, "delay")
+	result.delayMs = delay > 0 and tostring(delay) or ""
+	result.delay = delay == 0 and "off" or path.auto == "1" and "automatic" or "fixed"
+	local height, scan = (path.video or ""):match("^%d+x(%d+)([ip])")
+	result.video = height and height .. scan .. (number(path, "fps") > 0 and tostring(number(path, "fps")) or "") or ""
+	if path.ecm then -- the CAID and ECM PID pairs of each decoder, nil for a module that does not tell them
+		result.ecms = {}
+		for group in (path.ecm .. ","):gmatch("([^,]*),") do
+			local list = {}
+			for caid, pid in group:gmatch("(%x+):(%x+)") do
+				list[#list + 1] = string.format("%04X:%04X", tonumber(caid, 16), tonumber(pid, 16))
+			end
+			result.ecms[#result.ecms + 1] = list
+		end
+	end
+	return result
+end
+
+-- the status for a service that does not run through the module
+local function idleStatus(status)
+	local result = copy(status)
+	result.active, result.source, result.target, result.algo, result.keys, result.video, result.delay, result.delayMs, result.writes, result.sections = false, "", "", "", "", "", "", "", 0, "path"
+	for _, counter in ipairs(COUNTERS) do
+		result[counter] = 0
+	end
+	return result
+end
+
+-- reader, ECM time and the CAID:ECM PID pair from the ecm.info of the softcam
 local function readEcm()
 	local text
 	for _, path in ipairs({ "/tmp/ecm.info", "/tmp/.oscam/ecm.info", "/var/tmp/.oscam/ecm.info", "/tmp/.ncam/ecm.info", "/var/tmp/.ncam/ecm.info", "/var/tmp/ecm.info" }) do
@@ -351,7 +469,22 @@ local function readEcm()
 		milliseconds = milliseconds * 1000
 	end
 	local reader = text:match("\n%s*reader%s*:%s*([^\n]-)%s*\n") or text:match("\n%s*from%s*:%s*([^\n]-)%s*\n")
-	return reader ~= "" and reader or nil, milliseconds and math.floor(milliseconds + 0.5)
+	local lower = text:lower()
+	local caid = tonumber(lower:match("\n%s*caid%s*[:=]%s*0x(%x+)") or lower:match("\n%s*caid%s*[:=]%s*(%x+)") or "", 16)
+	local pid = tonumber(lower:match("\n%s*pid%s*[:=]%s*0x(%x+)") or lower:match("\n%s*pid%s*[:=]%s*(%x+)") or "", 16)
+	return reader ~= "" and reader or nil, milliseconds and math.floor(milliseconds + 0.5), caid and pid and string.format("%04X:%04X", caid, pid)
+end
+
+-- the softcam that writes the ecm.info, as far as its files tell
+local function softcamName()
+	for _, entry in ipairs({ { "/tmp/.oscam/oscam.version", "OSCam" }, { "/var/tmp/.oscam/oscam.version", "OSCam" }, { "/tmp/.ncam/ncam.version", "NCam" }, { "/var/tmp/.ncam/ncam.version", "NCam" } }) do
+		local file = io.open(entry[1], "r")
+		if file then
+			file:close()
+			return entry[2]
+		end
+	end
+	return tr("Softcam")
 end
 
 local function readLogs()
@@ -548,7 +681,7 @@ end
 -- positions on a 1280x720 canvas, scaled to the screen like the Enigma2 plugin
 local Layout = {
 	SUBTITLE = { 72, 99, 400, 22 },
-	HISTORY_TITLE = { 70, 516, 300, 22 },
+	HISTORY_TITLE = { 70, 528, 300, 22 },
 	PILL = { 980, 60, 240, 40 },
 	BOXINFO = { 760, 108, 460, 22 },
 	SYSINFO = { 600, 130, 620, 18 },
@@ -560,31 +693,35 @@ local Layout = {
 	RING_TITLE = { 115, 307, 230, 22 },
 	PACKETS = { 95, 333, 270, 24 },
 	LIVE = { 60, 458, 340, 30 },
-	SERVICE = { 420, 146, 800, 40 },
-	SUBLINE = { 420, 186, 800, 26 },
-	ECM = { 420, 302, 800, 20 },
+	SERVICE = { 420, 130, 530, 40 }, -- left of the system line
+	PAGE = { 450, 60, 510, 40 }, -- between the title and the status pill
+	PAGE_ARROWS = { 860, 646, 23, 16 }, -- right of the colour keys, which keys the page takes, as a picture as not every font has the arrows
+	PAGE_HELP = { 891, 640, 164, 28 },
+	SUBLINE = { 420, 170, 800, 26 },
 	CHAIN_X = 420,
-	CHAIN_Y = 228,
+	CHAIN_Y = 208,
+	SOFTCAM_Y = 278.5, -- the box of the softcam under the dmxcsa box, its picture starts with the arrow up
 	CHAIN_WIDTH = 165,
 	CHAIN_GAP = 40,
 	ROWS_X = 420,
-	ROWS_Y = 330,
+	ROWS_Y = 342,
 	ROWS_DX = 410,
-	ROWS_DY = 56,
-	HISTORY_Y = 520,
+	ROWS_DY = 58,
+	HISTORY_Y = 532,
 	HISTORY_X0 = 70,
 	HISTORY_X1 = 1220,
 	HISTORY = 30,
 	HISTORY_HEIGHT = 38,
-	TEST = { 72, 600, 1148, 26 },
+	TEST = { 72, 612, 1148, 26 },
 	LEGEND_RIGHT = 1219,
-	LEGEND_Y = 517,
+	LEGEND_Y = 529,
 	LEGEND_BOX = 11,
 	LEGEND = { { "no data", 0x3d3d42 }, { "ok", 0x46d778 }, { "warning", 0xf0b428 }, { "disturbance", 0xe11423 } },
 	CHAIN_TITLES = { "Tuner", "dmxcsa", "Shadow", "Video/Audio" },
+	ROLES = { main = "Main picture", pip = "PiP", dvr = "Stream/Recording" },
 	ROW_TITLES = { "BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS", "ERRORS", "DELAY" },
 	KEYS_Y = 642,
-	KEYS = { { "red", 0xe11423, 60 }, { "green", 0x46d778, 280 }, { "yellow", 0xf4c400, 500 }, { "blue", 0x3c78f0, 720 } },
+	KEYS = { { "red", 0xe11423, 60 }, { "green", 0x46d778, 260 }, { "yellow", 0xf4c400, 460 }, { "blue", 0x3c78f0, 660 } },
 	AUTHOR = { 900, 642, 320, 24 },
 }
 
@@ -689,7 +826,11 @@ Monitor.__index = Monitor
 
 function Monitor.new()
 	local self = setmetatable({}, Monitor)
-	self.evaluation = Evaluation.new(Layout.HISTORY)
+	self.evaluations = {} -- for each page, so that its history runs on while another one is shown
+	self.pages = {}
+	self.page = "main"
+	self.ecm = {} -- the last reader, ECM time and CAID of the softcam, of whichever service
+	self.ecms = {} -- the last reader, ECM time and CAID of each CAID:ECM PID pair the pages descramble
 	self.cache = {}
 	self.regions = {}
 	self.labels = {
@@ -701,16 +842,23 @@ function Monitor.new()
 		packets = label(Layout.PACKETS, 15, COLORS.g, "center"),
 		live = label(Layout.LIVE, 17, WHITE, "center"),
 		service = label(Layout.SERVICE, 27, WHITE),
+		page = label(Layout.PAGE, 20, WHITE, "center"),
+		pagehelp = label(Layout.PAGE_HELP, 20, WHITE),
 		subline = label(Layout.SUBLINE, 16, GREY),
-		ecm = label(Layout.ECM, 15, COLORS.g),
 		test = label(Layout.TEST, 17, COLORS.a),
 		author = label(Layout.AUTHOR, 14, GREY, "right"),
 	}
 	local pill = Layout.PILL
 	self.labels.pilltext = label({ pill[1] + 36, pill[2], pill[3] - 50, pill[4] }, 20, WHITE, "center") -- centered in the room right of the dot
+	local softcamX = Layout.CHAIN_X + Layout.CHAIN_WIDTH + Layout.CHAIN_GAP
+	self.labels.softcamvalue = label({ softcamX + 4, Layout.SOFTCAM_Y + 14, Layout.CHAIN_WIDTH - 8, 22 }, 17, COLORS.g, "center")
+	self.labels.softcamtitle = label({ softcamX + 4, Layout.SOFTCAM_Y + 33, Layout.CHAIN_WIDTH - 8, 16 }, 12, GREY, "center")
 	for index = 0, 3 do
 		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
 		self.labels["node" .. index] = label({ x + 4, Layout.CHAIN_Y + 8, Layout.CHAIN_WIDTH - 8, 36 }, 19, WHITE, "center")
+		if index == 3 then -- a decoder or a reader, as the page tells
+			self.labels.nodetitle3 = label({ x + 4, Layout.CHAIN_Y + 34, Layout.CHAIN_WIDTH - 8, 20 }, 15, GREY, "center")
+		end
 		self:region("led" .. index, OX + scale(x + Layout.CHAIN_WIDTH - 18), OY + scale(Layout.CHAIN_Y + 8), scale(10) + 1, scale(10) + 1)
 	end
 	for index = 0, 5 do
@@ -720,11 +868,14 @@ function Monitor.new()
 		self.labels["extra" .. index] = label({ x + 200, y + 20, 180, 24 }, 14, GREY, "right")
 	end
 	for name, entry in pairs(self.labels) do
-		if name ~= "pilltext" then -- the text of the pill goes with the pill
+		if name ~= "pilltext" and not name:find("^softcam") then -- the texts of the pill and the softcam box go with their picture
 			self:region(name, entry.x, entry.y, entry.w, entry.h)
 		end
 	end
 	self:region("pill", OX + scale(pill[1]), OY + scale(pill[2]), scale(pill[3]), scale(pill[4]))
+	local arrows = Layout.PAGE_ARROWS
+	self:region("pagearrows", OX + scale(arrows[1]), OY + scale(arrows[2]), scale(arrows[3]) + 1, scale(arrows[4]) + 1)
+	self:region("softcam", OX + scale(softcamX), OY + scale(Layout.SOFTCAM_Y), scale(165.5) + 1, scale(52) + 1)
 	self.dots = {}
 	for index = 0, Layout.RING_DOTS - 1 do
 		local angle = math.rad(index * 360.0 / Layout.RING_DOTS - 90)
@@ -765,16 +916,15 @@ end
 function Monitor:paintBackground()
 	n:PaintBox(OX, OY, scale(1280), scale(720), 0x00000000) -- the image is translucent, it must not blend with what was there
 	icon("bg", OX, OY)
-	drawText(tr("Live descrambling"), self.labels.subtitle.x, self.labels.subtitle.y, self.labels.subtitle.w, self.labels.subtitle.h, 15, GREY)
 	drawText(string.format(tr("LAST %d SECONDS"), math.floor(Layout.HISTORY * INTERVAL)), self.labels.historytitle.x, self.labels.historytitle.y, self.labels.historytitle.w, self.labels.historytitle.h, 14, GREY)
 	local author = self.labels.author
 	drawText(string.format("v%s  ·  %s", VERSION, string.format(tr("by %s"), "keggy6893")), author.x, author.y, author.w, author.h, 14, GREY, "right")
 	-- the titles in the background, in the language set
 	local ring = Layout.RING_TITLE
 	drawText(tr("% descrambled"), OX + scale(ring[1]), OY + scale(ring[2]), scale(ring[3]), scale(ring[4]), 17, GREY, "center")
-	for index, text in ipairs(Layout.CHAIN_TITLES) do
+	for index = 1, 3 do
 		local x = Layout.CHAIN_X + (index - 1) * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
-		drawText(index == 4 and tr(text) or text, OX + scale(x + 4), OY + scale(Layout.CHAIN_Y + 34), scale(Layout.CHAIN_WIDTH - 8), scale(20), 15, GREY, "center")
+		drawText(Layout.CHAIN_TITLES[index], OX + scale(x + 4), OY + scale(Layout.CHAIN_Y + 34), scale(Layout.CHAIN_WIDTH - 8), scale(20), 15, GREY, "center")
 	end
 	for index, text in ipairs(Layout.ROW_TITLES) do
 		local x = Layout.ROWS_X + (index - 1) % 2 * Layout.ROWS_DX
@@ -826,6 +976,9 @@ function Monitor:paint() -- everything, as after a window of its own was closed
 	end
 	self.cache = {}
 	self:setText("boxinfo", imageText())
+	if #self.pages == 0 then
+		self:refresh()
+	end
 	self:update()
 end
 
@@ -869,29 +1022,194 @@ function Monitor:setPill(color, text)
 	end
 end
 
+local function ask(path) -- an answer of Neutrino's web server
+	local pipe = io.popen("wget -q -T 1 -O - 'http://127.0.0.1" .. path .. "' 2>/dev/null")
+	local answer = pipe and pipe:read("*a") or ""
+	if pipe then
+		pipe:close()
+	end
+	return answer
+end
+
 function Monitor:serviceName()
 	-- Neutrino's web server knows the running channel; asked every few seconds only
 	self.serviceTicks = (self.serviceTicks or 0) - 1
 	if self.serviceTicks <= 0 then
 		self.serviceTicks = 5
-		local pipe = io.popen("wget -q -T 1 -O - 'http://127.0.0.1/control/getchannel?format=json' 2>/dev/null")
-		local answer = pipe and pipe:read("*a") or ""
-		if pipe then
-			pipe:close()
-		end
+		local answer = ask("/control/getchannel?format=json")
 		self.service = answer:match('"name"%s*:%s*"([^"]*)"') or ""
+		local id = answer:match('"id"%s*:%s*"?(%x+)"?')
+		self.serviceSid = id and tonumber(id:sub(-4), 16) or 0 -- the program number is the lowest 16 bits of the channel id
 	end
 	return self.service
 end
 
-function Monitor:update()
+function Monitor:channelName(sid, tsid, onid) -- the name of a program number from the channel list, asked once a minute only
+	if not self.channels or os.time() - self.channelsTime > 60 then
+		self.channels, self.sids, self.channelsTime = {}, {}, os.time()
+		for id, name in ask("/control/channellist"):gmatch("(%x+) ([^\n]+)") do
+			-- the channel id holds transport stream id, original network id and program number in its lowest 48 bits
+			local key = string.format("%d:%d:%d", tonumber(id:sub(-4), 16) or 0, tonumber(id:sub(-12, -9), 16) or 0, tonumber(id:sub(-8, -5), 16) or 0)
+			local program = tonumber(id:sub(-4), 16)
+			if program and not self.channels[key] then
+				self.channels[key] = name
+				local names = self.sids[program] or {}
+				names[name] = true
+				self.sids[program] = names
+			end
+		end
+	end
+	local name = self.channels[string.format("%d:%d:%d", sid, tsid or 0, onid or 0)]
+	if not name then -- without the transponder only a program number the list has once tells the name
+		local count, only = 0, nil
+		for candidate in pairs(self.sids[sid] or {}) do
+			count, only = count + 1, candidate
+		end
+		name = count == 1 and only or nil
+	end
+	return name
+end
+
+-- a page for each path of the module, the one of the main picture always first
+function Monitor:refresh()
 	local status = readStatus()
-	local evaluation = self.evaluation
-	evaluation:update(status, self.now or os.time())
+	local paths = status and readPaths()
+	local current = self:serviceName()
+	local pages = {}
+	if paths then -- the sound of the main picture on a path of its own (DreamNextGen) is no service of its own
+		local services = {}
+		for _, path in ipairs(paths) do
+			if path.role ~= "audio" then
+				services[#services + 1] = path
+			end
+		end
+		paths = services
+	end
+	self.paths = paths and #paths -- how many the module runs, nil for a module that does not tell
+	-- the softcam writes its ecm.info in turn for each service it serves, the ECM PID tells which
+	local reader, milliseconds, pair = readEcm()
+	self.ecm = { reader = reader, milliseconds = milliseconds, caid = pair and pair:sub(1, 4) }
+	if pair then
+		self.ecms[pair] = self.ecm
+	end
+	if not paths then -- without the paths of the module the page shows its numbers as one
+		pages[1] = { key = "main", status = status, name = current, role = "" }
+	else
+		local main
+		local keys = {}
+		for _, path in ipairs(paths) do
+			local sid = number(path, "sid")
+			local role = path.role == "pip" and "pip" or path.role == "main" and "main" or "dvr"
+			local tsid, onid = number(path, "tsid"), number(path, "onid") -- the same for all paths of a demux
+			local name = sid == self.serviceSid and current ~= "" and current or self:channelName(sid, tsid, onid)
+			local names, seen = {}, {}
+			for hex in (path.decsid or ""):gmatch("0x(%x+)") do -- the service of each decoder, all on the transponder of the path
+				local decSid = tonumber(hex, 16)
+				local decName = decSid == self.serviceSid and current ~= "" and current or decSid > 0 and self:channelName(decSid, tsid, onid)
+				if decName and not seen[decName] then
+					names[#names + 1], seen[decName] = decName, true
+				end
+			end
+			if #names > 0 then
+				name = table.concat(names, " + ")
+			end
+			if role == "main" and not main then
+				main = path.node .. ":" .. sid
+				-- the PiP on the same transponder: one path feeds both decoders
+				pages[#pages + 1] = { key = "main", status = pathStatus(status, path, status.shadows), name = name or current, role = (path.dec or ""):find(",", 1, true) and "main+pip" or "main" }
+			else
+				local key = path.node .. ":" .. sid
+				keys[key] = (keys[key] or 0) + 1
+				if keys[key] > 1 then -- several readers of one service, each a page of its own
+					key = key .. "#" .. keys[key]
+				end
+				pages[#pages + 1] = { key = key, status = pathStatus(status, path, status.shadows), name = name or string.format("%s  ·  SID 0x%04x", path.node, sid), role = role }
+			end
+		end
+		if not main then -- the main picture without the module, e.g. a free channel
+			main = ":" .. current
+			pages[#pages + 1] = { key = "main", status = idleStatus(status), name = current, role = "main" }
+		end
+		if main ~= self.main then -- a new service starts its history anew
+			self.main = main
+			self.evaluations.main = nil
+		end
+		local order = { main = 0, pip = 1, dvr = 2 }
+		for index, page in ipairs(pages) do
+			page.order = (page.key == "main" and 0 or order[page.role]) * 100 + index
+		end
+		table.sort(pages, function(a, b) return a.order < b.order end)
+	end
+	local evaluations = {}
+	for _, page in ipairs(pages) do
+		evaluations[page.key] = self.evaluations[page.key] or Evaluation.new(Layout.HISTORY)
+		evaluations[page.key]:update(page.status, self.now or os.time())
+	end
+	self.evaluations = evaluations
+	self.pages = pages
+	local ecms = {} -- not those of a service before or of a fast channel change
+	for _, page in ipairs(pages) do
+		for _, group in ipairs(page.status and page.status.ecms or {}) do
+			for _, pair in ipairs(group) do
+				ecms[pair] = self.ecms[pair]
+			end
+		end
+	end
+	self.ecms = ecms
+	if not evaluations[self.page] then
+		self.page = "main"
+	end
+end
+
+function Monitor:turn(step) -- goes through the paths of the module, shown right away and not only at the next tick
+	if #self.pages > 1 then
+		local at = 1
+		for index, page in ipairs(self.pages) do
+			if page.key == self.page then
+				at = index
+			end
+		end
+		self.page = self.pages[(at - 1 + step) % #self.pages + 1].key
+		self:update()
+	end
+end
+
+function Monitor:update()
+	local page, number = self.pages[1], 1
+	for index, entry in ipairs(self.pages) do
+		if entry.key == self.page then
+			page, number = entry, index
+		end
+	end
+	local status, role = page.status, page.role
+	local evaluation = self.evaluations[page.key]
+	self.evaluation = evaluation
 	local color, text = evaluation:state(status)
 	self:setPill(color, text)
-	local service = self:serviceName()
-	self:setText("service", service ~= "" and service or "–")
+	self:setText("service", page.name ~= "" and page.name or "–")
+	local roles = {}
+	for part in role:gmatch("[^+]+") do
+		roles[#roles + 1] = tr(Layout.ROLES[part])
+	end
+	local pageText = table.concat(roles, " + ")
+	if #self.pages > 1 then
+		pageText = pageText .. string.format("  ·  %d / %d", number, #self.pages)
+	end
+	self:setText("page", pageText)
+	if #self.pages > 1 then
+		self:setIcon("pagearrows", "arrows")
+	elseif self.cache.pagearrows then
+		self.cache.pagearrows = nil
+		self:clear("pagearrows")
+	end
+	self:setText("pagehelp", #self.pages > 1 and tr("Scroll") or "")
+	local subtitle = tr("Live descrambling")
+	if self.paths and self.paths > 0 then
+		subtitle = subtitle .. "  ·  " .. (self.paths == 1 and tr("1 service") or string.format(tr("%d services"), self.paths))
+	end
+	self:setText("subtitle", subtitle)
+	local sink = role == "dvr" and tr("Reader") or tr("Decoder")
+	self:setText("nodetitle3", role == "dvr" and tr(Layout.ROLES.dvr) or tr("Video/Audio"))
 	local active = status ~= nil and status.active
 	local nodes
 	if status == nil then
@@ -906,20 +1224,20 @@ function Monitor:update()
 			self:setText("value" .. index, "–")
 			self:setText("extra" .. index, "")
 		end
-		nodes = { "–", tr("off"), "–", tr("Decoder") }
+		nodes = { "–", tr("off"), "–", sink }
 	else
 		self:updateCounters(status, color, active)
 		if active then
-			nodes = { status.source ~= "" and status.source or "–", status.algo ~= "" and status.algo or "CSA", status.target ~= "" and status.target or "–", tr("Decoder") }
+			nodes = { status.source ~= "" and status.source or "–", status.algo ~= "" and status.algo or "CSA", status.target ~= "" and status.target or "–", sink }
 		else
-			nodes = { "–", status.enabled and tr("ready") or tr("off"), "–", tr("Decoder") }
+			nodes = { "–", status.enabled and tr("ready") or tr("off"), "–", sink }
 		end
 	end
 	for index, node in ipairs(nodes) do
 		self:setText("node" .. (index - 1), node)
 		self:setIcon("led" .. (index - 1), "led_" .. (active and (color ~= "d" and color or "g") or "d"))
 	end
-	self:updateEcm(active)
+	self:updateEcm(status, active, page.key)
 	self:updateHistory()
 	self:updateTest()
 	self:updateSystem(status)
@@ -937,20 +1255,34 @@ function Monitor:updateTest()
 end
 
 -- only while dmxcsa descrambles, the file of a channel before can stay behind
-function Monitor:updateEcm(active)
-	local reader, milliseconds
-	if active then
-		reader, milliseconds = readEcm()
+function Monitor:updateEcm(status, active, key)
+	local entry = {}
+	if active and status.ecms then -- the entry of the service of this page, the one of its first decoder first
+		for _, group in ipairs(status.ecms) do
+			for _, pair in ipairs(group) do
+				entry = next(entry) == nil and self.ecms[pair] or entry
+			end
+		end
+	elseif active and key == "main" then -- without the CA systems of the module the last entry, of the main picture or not
+		entry = self.ecm
 	end
-	local parts = {}
-	if reader then
-		parts[#parts + 1] = "Reader: " .. reader
+	local milliseconds = entry.milliseconds
+	local color = not milliseconds and "d" or milliseconds < 500 and "g" or milliseconds < 1500 and "a" or "r"
+	local parts = { softcamName() }
+	parts[#parts + 1] = entry.reader
+	parts[#parts + 1] = entry.caid
+	local value, title = milliseconds and string.format("%d ms", milliseconds) or "–", table.concat(parts, "  ·  ")
+	local key = color .. value .. title
+	if self.cache.softcam ~= key then
+		self.cache.softcam = key
+		self:clear("softcam")
+		local region = self.regions.softcam
+		icon("softcam_" .. color, region.x, region.y)
+		icon("led_" .. color, OX + scale(Layout.CHAIN_X + Layout.CHAIN_WIDTH + Layout.CHAIN_GAP + Layout.CHAIN_WIDTH - 18), OY + scale(Layout.SOFTCAM_Y + 19))
+		local entryValue, entryTitle = self.labels.softcamvalue, self.labels.softcamtitle
+		drawText(value, entryValue.x, entryValue.y, entryValue.w, entryValue.h, entryValue.size, color ~= "d" and COLORS[color] or GREY, "center")
+		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, GREY, "center")
 	end
-	if milliseconds then
-		parts[#parts + 1] = string.format("ECM: %d ms", milliseconds)
-	end
-	local color = COLORS[(not milliseconds or milliseconds < 500) and "g" or milliseconds < 1500 and "a" or "r"]
-	self:setText("ecm", table.concat(parts, "  ·  "), color)
 end
 
 function Monitor:updateHistory()
@@ -1101,11 +1433,20 @@ local function hideMonitor() -- as in Enigma2, the monitor gives way to a window
 	n:PaintBox(OX, OY, scale(1280), scale(720), 0x00000000)
 end
 
+local function drawKeys(x, y, keys) -- the colour keys of a window, { text, color, position }
+	for _, key in ipairs(keys) do
+		box(x + scale(key[3] - 30), y + scale(524), scale(16), scale(16), key[2])
+		drawText(key[1], x + scale(key[3] - 6), y + scale(518), scale(190), scale(28), 20, 0xffffff)
+	end
+end
+
 local function showText(title, text)
 	hideMonitor()
 	local x, y = window()
 	local size = 17
-	local lines = wrap(text, scale(940), size)
+	local masked, cws = text:gsub("%f[%w]cw=(%x+)", function(cw) return "cw=" .. string.rep("*", #cw) end)
+	local showCws = false
+	local lines = wrap(masked, scale(940), size)
 	local lineHeight = math.floor(size * factor * 1.35 + 0.5)
 	local rows = math.floor(scale(415) / lineHeight)
 	local top = 1
@@ -1115,10 +1456,23 @@ local function showText(title, text)
 		for row = 0, rows - 1 do
 			drawText(lines[top + row], x + scale(30), y + scale(75) + row * lineHeight, scale(940), lineHeight, size, WHITE)
 		end
-		drawText(tr("UP/DOWN scroll") .. "  ·  " .. tr("OK/EXIT close"), x + scale(30), y + scale(520), scale(940), scale(28), 15, GREY, "right")
+		local keys = { { tr("Close"), 0xe11423, 60 } }
+		if cws > 0 then
+			keys[2] = { showCws and tr("Hide CWs") or tr("Show CWs"), 0x46d778, 280 }
+		end
+		drawKeys(x, y, keys)
+		local help = tr("scroll") .. "  ·  " .. tr("OK/EXIT close")
+		drawText(help, x + scale(490), y + scale(520), scale(480), scale(28), 15, GREY, "right")
+		icon("arrowsgrey", x + scale(490 + 480) - textWidth(15, help) - scale(17 + 6), y + scale(523)) -- a picture, as not every font has the arrows
 		local msg = waitKey()
-		if isExit(msg) or msg == RC.ok then
+		if isExit(msg) or msg == RC.ok or msg == RC.red then
 			break
+		elseif msg == RC.green and cws > 0 then
+			showCws = not showCws
+			lines = wrap(showCws and text or masked, scale(940), size)
+			while top > #lines do
+				top = math.max(1, top - rows)
+			end
 		elseif (msg == RC.down or msg == RC.right) and top + rows <= #lines then
 			top = top + rows
 		elseif (msg == RC.up or msg == RC.left) and top > 1 then
@@ -1260,10 +1614,7 @@ local function showSettings()
 			end
 			drawText(line, x + scale(30), y + scale(rowY(#rows + 1) + 10) + (row - 1) * lineHeight, scale(940), lineHeight, 17, GREY)
 		end
-		for index, key in ipairs(keys) do
-			box(x + scale(key[3] - 30), y + scale(524), scale(16), scale(16), key[2])
-			drawText(key[1], x + scale(key[3] - 6), y + scale(518), scale(190), scale(28), 20, 0xffffff)
-		end
+		drawKeys(x, y, keys)
 		drawText(tr("UP/DOWN select") .. "  ·  " .. tr("LEFT/RIGHT change"), x + scale(690), y + scale(520), scale(280), scale(28), 15, GREY, "right")
 		local msg = waitKey()
 		if isExit(msg) or msg == RC.red then
@@ -1314,6 +1665,11 @@ while true do
 	elseif msg == RC.blue then
 		showSettings()
 		reopened = true
+	elseif msg == RC.up or msg == RC.down then
+		local ok, problem = pcall(monitor.turn, monitor, msg == RC.up and -1 or 1)
+		if not ok then
+			print("[dmxcsamonitor] " .. tostring(problem))
+		end
 	end
 	if reopened then
 		monitor.now = now()
@@ -1321,7 +1677,10 @@ while true do
 		nextTick = now() + INTERVAL
 	elseif now() >= nextTick then
 		monitor.now = now()
-		local ok, problem = pcall(monitor.update, monitor) -- a changed status format must not end the plugin
+		local ok, problem = pcall(function() -- a changed status format must not end the plugin
+			monitor:refresh()
+			monitor:update()
+		end)
 		if not ok then
 			print("[dmxcsamonitor] " .. tostring(problem))
 		end

@@ -2,12 +2,12 @@
 # Python 2.7 compatible (VTI) and Python 3.
 from math import cos, radians, sin
 from os import uname
-from os.path import dirname, join
-from re import match, search, sub
+from os.path import dirname, exists, join
+from re import findall, match, search, sub
 from time import time
 from traceback import print_exc
 
-from enigma import ePoint, eTimer, getDesktop, gRGB
+from enigma import ePoint, eServiceCenter, eServiceReference, eTimer, getDesktop, gRGB
 
 from Components.ActionMap import ActionMap
 from Components.config import KEY_LEFT, KEY_RIGHT, ConfigSelection, ConfigSubsection, ConfigYesNo, config, configfile
@@ -29,6 +29,10 @@ try:  # Images without it write the titles in the regular font.
 	from enigma import getFontFaces
 except ImportError:
 	getFontFaces = None
+try:  # The streams of the box, not in every image.
+	from enigma import eStreamServer
+except ImportError:
+	eStreamServer = None
 
 from . import _
 
@@ -213,7 +217,7 @@ dmxcsaConfig = DmxcsaConfig()
 class Layout(object):
 	# Positions on a 1280x720 canvas, scaled to the desktop.
 	SUBTITLE = (72, 99, 400, 22)
-	HISTORY_TITLE = (70, 516, 300, 22)
+	HISTORY_TITLE = (70, 528, 300, 22)
 	PILL = (980, 60, 240, 40)
 	BOXINFO = (760, 108, 460, 22)
 	SYSINFO = (600, 130, 620, 18)
@@ -225,31 +229,35 @@ class Layout(object):
 	RING_TITLE = (115, 316, 230, 22)
 	PACKETS = (95, 343, 270, 24)
 	LIVE = (60, 458, 340, 30)
-	SERVICE = (420, 146, 800, 40)
-	SUBLINE = (420, 186, 800, 26)
-	ECM = (420, 302, 800, 20)
+	SERVICE = (420, 130, 530, 40)  # Left of the system line.
+	PAGE = (450, 60, 510, 40)  # Between the title and the status pill.
+	PAGE_ARROWS = (860, 646, 23, 16)  # Right of the colour keys, which keys the page takes, as a picture as not every skin font has the arrows.
+	PAGE_HELP = (891, 640, 164, 28)
+	SUBLINE = (420, 170, 800, 26)
 	CHAIN_X = 420
-	CHAIN_Y = 228
+	CHAIN_Y = 208
+	SOFTCAM_Y = 278.5  # The box of the softcam under the dmxcsa box, its picture starts with the arrow up.
 	CHAIN_WIDTH = 165
 	CHAIN_GAP = 40
 	ROWS_X = 420
-	ROWS_Y = 330
+	ROWS_Y = 342
 	ROWS_DX = 410
-	ROWS_DY = 56
-	HISTORY_Y = 520
+	ROWS_DY = 58
+	HISTORY_Y = 532
 	HISTORY_X0 = 70
 	HISTORY_X1 = 1220
 	HISTORY = 30
 	HISTORY_HEIGHT = 38
-	TEST = (72, 600, 1148, 26)
+	TEST = (72, 612, 1148, 26)
 	LEGEND_RIGHT = 1219
-	LEGEND_Y = 517
+	LEGEND_Y = 529
 	LEGEND_BOX = 11
 	LEGEND = (("no data", 0x3d3d42), ("ok", COLORS["g"]), ("warning", COLORS["a"]), ("disturbance", COLORS["r"]))
 	CHAIN_TITLES = ("Tuner", "dmxcsa", "Shadow", "Video/Audio")
+	ROLES = {"main": "Main picture", "pip": "PiP", "recording": "Recording", "stream": "Stream", "timeshift": "Timeshift", "dvr": "Stream/Recording"}
 	ROW_TITLES = ("BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS", "ERRORS", "DELAY")
 	KEYS_Y = 642
-	KEYS = (("key_red", 0xe11423, 60), ("key_green", 0x46d778, 280), ("key_yellow", 0xf4c400, 500), ("key_blue", 0x3c78f0, 720))
+	KEYS = (("key_red", 0xe11423, 60), ("key_green", 0x46d778, 260), ("key_yellow", 0xf4c400, 460), ("key_blue", 0x3c78f0, 660))
 	AUTHOR = (900, 642, 320, 24)
 
 	def __init__(self):
@@ -269,6 +277,13 @@ class Layout(object):
 	def rowXY(self, index):
 		return self.ROWS_X + index % 2 * self.ROWS_DX, self.ROWS_Y + index // 2 * self.ROWS_DY
 
+	def keys(self, count):  # The colour keys of the windows for texts and settings.
+		skin = []
+		for name, color, x in self.KEYS[:count]:
+			skin.append("<widget name=\"{5}box\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(self.scale(x - 30), self.scale(524), self.scale(16), self.scale(16), color, name))
+			skin.append("<widget source=\"{0}\" render=\"Label\" position=\"{1},{2}\" size=\"{3},{4}\" font=\"Regular;{5}\" foregroundColor=\"#00ffffff\" backgroundColor=\"#000a0a0c\" transparent=\"1\" valign=\"center\" zPosition=\"2\" />".format(name, self.scale(x - 6), self.scale(518), self.scale(190), self.scale(28), self.scale(20)))
+		return skin
+
 	def historyX(self, index):
 		width = (self.HISTORY_X1 - self.HISTORY_X0) / float(self.HISTORY)
 		return self.HISTORY_X0 + index * width, width
@@ -281,6 +296,7 @@ class Layout(object):
 class DmxcsaStatus(object):
 	PROC = "/proc/dmxcsa"
 	MODULE = "/sys/module/dmxcsa"
+	PATHS = "/sys/module/dmxcsa/outputs"
 	COUNTERS = ("scrambled", "descrambled", "noKey", "pesBad", "writeErrors", "dropped")
 
 	def readFile(self, path):
@@ -295,27 +311,103 @@ class DmxcsaStatus(object):
 		text = self.readFile(self.PROC)
 		status = None if text is None else self.parse(text)
 		if status:
-			status["events"] = tuple(self.lastLine(join(self.MODULE, x)) for x in ("latecw", "badcw"))
+			status["eventLines"] = tuple((self.readFile(join(self.MODULE, x)) or "").strip().splitlines() for x in ("latecw", "badcw"))
+			status["events"] = tuple(x[-1] if x else "" for x in status["eventLines"])
 		return status
 
-	def readEcm(self):  # Reader and ECM time from the ecm.info of the softcam, (None, None) without one.
+	def readPaths(self):  # A dict for each path the module runs, None for a module without the file.
+		text = self.readFile(self.PATHS)
+		paths = None
+		if text is not None:
+			paths = []
+			for line in text.splitlines():
+				parts = line.split()
+				if parts and parts[0].startswith("demux"):
+					path = dict(x.split("=", 1) for x in parts[1:] if "=" in x)
+					path["node"] = parts[0]
+					paths.append(path)
+		return paths
+
+	@staticmethod
+	def number(path, key):
+		try:
+			return int(path.get(key, "0"), 0)
+		except ValueError:
+			return 0
+
+	def pathStatus(self, status, path):  # The status of the module with the numbers of one path, which run since it came up.
+		result = dict(status)
+		number = self.number
+		result.update({
+			"active": True,
+			"source": path["node"],
+			"target": status["shadows"].get(path["node"], ""),
+			"scrambled": number(path, "scrambled"),
+			"descrambled": number(path, "descrambled"),
+			"noKey": number(path, "nokey"),
+			"pesBad": number(path, "pesbad"),
+			"writeErrors": number(path, "werrs"),
+			"dropped": number(path, "dropped"),
+			"writes": number(path, "bytes"),  # Stands still while the module holds the path for a late CW.
+			"keys": " ".join(x for x in ("even", "odd") if number(path, x)),
+			"sections": ("path",),
+			"events": self.pathEvents(status, path)
+		})
+		delay = number(path, "delay")
+		result["delayMs"] = str(delay) if delay else ""
+		result["delay"] = "off" if not delay else "automatic" if path.get("auto") == "1" else "fixed"
+		found = match(r"(\d+)x(\d+)([ip])", path.get("video", ""))
+		fps = number(path, "fps")
+		result["video"] = "{0}{1}{2}".format(found.group(2), found.group(3), fps or "") if found else ""
+		# The CAID and ECM PID pairs of each decoder, None for a module that does not tell them.
+		result["ecms"] = None if "ecm" not in path else [[(int(x, 16), int(y, 16)) for x, y in findall(r"([0-9A-Fa-f]+):([0-9A-Fa-f]+)", group)] for group in path["ecm"].split(",")]
+		return result
+
+	def pathEvents(self, status, path):  # The last late and wrong CW of this path, of any path when the module does not tell the path.
+		node = path["node"][5:]
+		sid = self.number(path, "sid")
+		result = []
+		for lines in status["eventLines"]:
+			if any(" demux=" in x for x in lines):
+				lines = [x for x in lines if search(r"\bdemux={0}\b".format(node), x) and self.lineSid(x) == sid]
+			result.append(lines[-1] if lines else "")
+		return tuple(result)
+
+	@staticmethod
+	def lineSid(line):
+		found = search(r"\bsid=(0x[0-9A-Fa-f]+|\d+)", line)
+		return int(found.group(1), 0) if found else 0
+
+	def idleStatus(self, status):  # The status for a service that does not run through the module.
+		result = dict(status)
+		result.update({"active": False, "source": "", "target": "", "algo": "", "keys": "", "video": "", "delay": "", "delayMs": "", "writes": 0, "sections": ("path",)})
+		for counter in self.COUNTERS:
+			result[counter] = 0
+		return result
+
+	@staticmethod
+	def softcamName():  # The softcam that writes the ecm.info, as far as its files tell.
+		for path, name in (("/tmp/.oscam/oscam.version", "OSCam"), ("/var/tmp/.oscam/oscam.version", "OSCam"), ("/tmp/.ncam/ncam.version", "NCam"), ("/var/tmp/.ncam/ncam.version", "NCam")):
+			if exists(path):
+				return name
+		return _("Softcam")
+
+	def readEcm(self):  # Reader, ECM time, CAID and ECM PID from the ecm.info of the softcam, all None without one.
 		for path in ("/tmp/ecm.info", "/tmp/.oscam/ecm.info", "/var/tmp/.oscam/ecm.info", "/tmp/.ncam/ecm.info", "/var/tmp/.ncam/ecm.info", "/var/tmp/ecm.info"):
 			text = self.readFile(path)
 			if text is not None:
 				break
 		else:
-			return None, None
+			return None, None, None, None
 		found = search(r"(?im)^\s*ecm\s*time\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", text)
 		milliseconds = None
 		if found:
 			value = float(found.group(1))
 			milliseconds = int(round(value * 1000 if "." in found.group(1) else value))  # In ms, or in seconds with a decimal point.
 		found = search(r"(?im)^\s*(?:reader|from)\s*:\s*(\S.*?)\s*$", text)
-		return (found.group(1) if found else None), milliseconds
-
-	def lastLine(self, path):
-		lines = (self.readFile(path) or "").strip().splitlines()
-		return lines[-1] if lines else ""
+		reader = found.group(1) if found else None
+		caid, pid = (search(r"(?im)^\s*{0}\s*[:=]\s*(?:0x)?([0-9A-F]+)\s*$".format(x), text) for x in ("caid", "pid"))
+		return reader, milliseconds, caid and int(caid.group(1), 16), pid and int(pid.group(1), 16)
 
 	def readLogs(self):
 		parts = []
@@ -357,6 +449,7 @@ class DmxcsaStatus(object):
 		full = text
 		found = search(r"\nthis service:[^\n]*(?:\n(?:[ \t][^\n]*)?)*", text)
 		service = found.group(0) if found else ""
+		status["shadows"] = dict(findall(r"(demux\d+)\s*->\s*(demux\d+)", service.split("\n", 2)[1] if service else ""))
 		found = search(r"(?m)^\s*load\s+(\d+(?:\.\d+)?)\s*%", text)
 		if found:  # The module's share of all cores in the last second.
 			status["cpu"] = float(found.group(1))
@@ -391,10 +484,11 @@ class DmxcsaStatus(object):
 				status["dropped"] = int(line.group(1))
 		# Snapshots only compare when their counters come from the same section.
 		status["sections"] = tuple(None if x is None else bool(service and x.start() < len(service)) for x in (packets, pes, io, line))
-		found = search(r"\n\s*delay\s+(\d+)\s*ms(?:\s*\(([^)]+)\))?", text)  # A fixed delay has no "(automatic)".
-		if found:
-			status["delayMs"] = found.group(1)
-			status["delay"] = (found.group(2) or "fixed").strip()
+		# A fixed delay has no "(automatic)", with more than one node each has a line of its own.
+		delays = findall(r"\n\s*delay\s+(?:(demux\d+):\s*)?(\d+)\s*ms(?:\s*\(([^)]+)\))?", text)
+		if delays:
+			node, status["delayMs"], mode = ([x for x in delays if x[0] == status["source"]] or delays)[0]
+			status["delay"] = (mode or "fixed").strip()
 		else:
 			found = search(r"delay\s+(automatic|off|\d+\s*ms)", text)
 			if found:
@@ -474,6 +568,99 @@ class Format(object):
 		else:
 			result = "+{0} B".format(count)
 		return result
+
+
+class Services(object):  # What enigma2 runs itself, by program number: main picture, PiP, recordings and streams.
+	ALL = "1:7:1:0:0:0:0:0:0:0:(type == 1) || (type == 17) || (type == 22) || (type == 25) || (type == 31) || (type == 134) || (type == 195)"
+	LIST_AGE = 60  # Seconds the names of the service list are kept.
+
+	def __init__(self):
+		self.names = {}
+		self.sids = {}
+		self.namesTime = 0
+
+	def listName(self, sid, tsid=0, onid=0):  # The name of a program number from the service list, for what enigma2 does not run as a service of its own, like QuadPiP.
+		if time() - self.namesTime > self.LIST_AGE:
+			self.names, self.sids, self.namesTime = {}, {}, time()
+			try:
+				for reference, name in eServiceCenter.getInstance().list(eServiceReference(self.ALL)).getContent("SN", True) or []:
+					fields = reference.split(":")
+					try:
+						key = tuple(int(fields[x], 16) for x in (3, 4, 5))
+					except (IndexError, ValueError):
+						continue
+					if key[0] and key not in self.names:
+						self.names[key] = name
+						self.sids.setdefault(key[0], set()).add(name)
+			except Exception:
+				print_exc()
+		name = self.names.get((sid, tsid, onid), "")
+		if not name:  # Without the transponder only a program number the list has once tells the name.
+			candidates = self.sids.get(sid, ())
+			name = next(iter(candidates)) if len(candidates) == 1 else ""
+		return self.clean(name)
+
+	@staticmethod
+	def clean(name):  # Without the emphasis marks of DVB names, under Python 2 as their UTF-8 bytes, a lone byte of which breaks the name.
+		for mark in ("\xc2\x86", "\xc2\x87", "\x86", "\x87"):
+			name = name.replace(mark, "")
+		return name.strip()
+
+	@staticmethod
+	def sid(reference):
+		try:
+			result = reference.getUnsignedData(1)
+		except AttributeError:  # Older images only have the signed one.
+			result = reference.getData(1) & 0xffff
+		return result
+
+	def name(self, reference):
+		info = eServiceCenter.getInstance().info(reference)
+		return self.clean(info.getName(reference) if info else "")
+
+	def references(self, session):  # Pairs of reference and role, each source on its own as not every image has all of them.
+		result = []
+		try:
+			result.append((session.nav.getCurrentlyPlayingServiceReference(), "main"))
+		except Exception:
+			pass
+		try:
+			if getattr(session, "pipshown", False):
+				pip = session.pip
+				result.append((pip.getCurrentServiceReference() if hasattr(pip, "getCurrentServiceReference") else pip.getCurrentService(), "pip"))
+		except Exception:
+			pass
+		try:
+			for timer in session.nav.RecordTimer.timer_list:
+				if timer.isRunning() and not getattr(timer, "justplay", False):
+					result.append((timer.service_ref.ref, "recording"))
+		except Exception:
+			pass
+		try:
+			for client in eStreamServer.getInstance().getConnectedClients():
+				result.append((eServiceReference(client[1]), "stream"))
+		except Exception:
+			pass
+		try:  # DreamOS streams through streamproxy and the web interface, whose list keeps ended streams without their service.
+			from Plugins.Extensions.WebInterface.WebScreens import streamingScreens  # Only images with this web interface have it.
+			for screen in streamingScreens:
+				if screen.getRecordService() is not None:
+					result.append((screen.getRecordServiceRef(), "stream"))
+		except Exception:
+			pass
+		return [x for x in result if x[0] and x[0].valid()]
+
+	def known(self, session):  # The name and the roles enigma2 knows for each program number.
+		result = {}
+		for reference, role in self.references(session):
+			sid = self.sid(reference)
+			if sid:
+				name, roles = result.get(sid, ("", []))
+				result[sid] = (name or self.name(reference), roles + [role])
+		return result
+
+
+services = Services()
 
 
 class Evaluation(object):
@@ -560,24 +747,63 @@ class DmxcsaText(Screen):
 		layout = Layout()
 		scale = layout.scale
 		x, y = layout.window(1000, 560)
-		self.skin = """<screen name="DmxcsaText" position="{0},{1}" size="{2},{3}" flags="wfNoBorder" backgroundColor="#000a0a0c">
+		skin = ["""<screen name="DmxcsaText" position="{0},{1}" size="{2},{3}" flags="wfNoBorder" backgroundColor="#000a0a0c">
 			<widget name="header" position="{4},{5}" size="{6},{7}" font="Regular;{8}" foregroundColor="#00e11423" backgroundColor="#000a0a0c" />
 			<widget name="text" position="{9},{10}" size="{11},{12}" font="Regular;{13}" foregroundColor="#00f5f5f5" backgroundColor="#000a0a0c" />
-			<widget name="help" position="{14},{15}" size="{16},{17}" font="Regular;{18}" foregroundColor="#0096969b" backgroundColor="#000a0a0c" halign="right" />
-		</screen>""".format(x, y, scale(1000), scale(560), scale(30), scale(20), scale(940), scale(40), scale(28), scale(30), scale(75), scale(940), scale(415), scale(17), scale(30), scale(520), scale(940), scale(28), scale(15))
+			<widget name="help" position="{14},{15}" size="{16},{17}" font="Regular;{18}" foregroundColor="#0096969b" backgroundColor="#000a0a0c" halign="right" />""".format(x, y, scale(1000), scale(560), scale(30), scale(20), scale(940), scale(40), scale(28), scale(30), scale(75), scale(940), scale(415), scale(17), scale(490), scale(520), scale(480), scale(28), scale(15))]
+		skin.append("<widget name=\"arrows\" position=\"{0},{1}\" size=\"{2},{3}\" alphatest=\"blend\" zPosition=\"1\" />".format(scale(490), scale(523), scale(17), scale(12)))
+		skin.extend(layout.keys(2))
+		skin.append("</screen>")
+		self.skin = "\n".join(skin)
 		Screen.__init__(self, session)
+		self.layout = layout
 		self.setTitle(title)
+		self.texts = (sub(r"\bcw=[0-9A-Fa-f]+", lambda x: "cw={0}".format("*" * (len(x.group(0)) - 3)), text), text)  # Without and with the CWs.
+		self.showCws = False
+		self.pages = []
 		self["header"] = Label(title)
-		self["text"] = ScrollLabel(text)
-		self["help"] = Label("{0}  ·  {1}".format(_("UP/DOWN scroll"), _("OK/EXIT close")))
-		self["actions"] = ActionMap(["OkCancelActions", "DirectionActions"], {
+		self["text"] = ScrollLabel(self.texts[0])
+		self["help"] = Label("{0}  ·  {1}".format(_("scroll"), _("OK/EXIT close")))
+		self["arrows"] = Pixmap()
+		self["key_red"] = StaticText(_("Close"))
+		self["key_green"] = StaticText(_("Show CWs") if self.texts[0] != text else "")
+		self["key_redbox"] = Label("")
+		self["key_greenbox"] = Label("")
+		self["actions"] = ActionMap(["OkCancelActions", "ColorActions", "DirectionActions"], {
 			"ok": self.close,
 			"cancel": self.close,
-			"up": self["text"].pageUp,
-			"down": self["text"].pageDown,
-			"left": self["text"].pageUp,
-			"right": self["text"].pageDown
+			"red": self.close,
+			"green": self.toggleCws,
+			"up": lambda: self.turn("pageUp"),
+			"down": lambda: self.turn("pageDown"),
+			"left": lambda: self.turn("pageUp"),
+			"right": lambda: self.turn("pageDown")
 		}, -1)
+		self.onLayoutFinish.append(self.layoutFinished)
+
+	def layoutFinished(self):
+		if not self["key_green"].getText():
+			self["key_greenbox"].hide()
+		try:  # The arrows in front of the right-aligned help, as a picture as not every skin font has them.
+			scale = self.layout.scale
+			x = scale(490 + 480) - self["help"].instance.calculateSize().width() - scale(17 + 6)
+			self["arrows"].instance.setPixmapFromFile(join(dirname(__file__), "images", "arrowsgrey_{0}.png".format(self.layout.suffix)))
+			self["arrows"].instance.move(ePoint(x, scale(523)))
+		except Exception:  # An image without calculateSize shows the text alone.
+			print_exc()
+			self["arrows"].hide()
+
+	def turn(self, direction):
+		self.pages.append(direction)
+		getattr(self["text"], direction)()
+
+	def toggleCws(self):
+		if self["key_green"].getText():
+			self.showCws = not self.showCws
+			self["key_green"].setText(_("Hide CWs") if self.showCws else _("Show CWs"))
+			self["text"].setText(self.texts[self.showCws])
+			for direction in self.pages:  # A new text starts at its top, go back to the same place.
+				getattr(self["text"], direction)()
 
 
 class DmxcsaSettings(Screen):
@@ -600,9 +826,7 @@ class DmxcsaSettings(Screen):
 			skin.append(label % ("name{0}".format(index), scale(46), scale(y), scale(560), scale(self.ROW_HEIGHT - 6), scale(21), WHITE, "left"))
 			skin.append(label % ("value{0}".format(index), scale(614), scale(y), scale(340), scale(self.ROW_HEIGHT - 6), scale(21), WHITE, "right"))
 		skin.append("<widget name=\"description\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" />".format(scale(30), scale(self.rowY(len(self.rows)) + 10), scale(940), scale(150), scale(17), GREY))
-		for name, color, x in Layout.KEYS[:3]:
-			skin.append("<widget name=\"{5}box\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"1\" />".format(scale(x - 30), scale(524), scale(16), scale(16), color, name))
-			skin.append("<widget source=\"{0}\" render=\"Label\" position=\"{1},{2}\" size=\"{3},{4}\" font=\"Regular;{5}\" foregroundColor=\"#00ffffff\" backgroundColor=\"#000a0a0c\" transparent=\"1\" valign=\"center\" zPosition=\"2\" />".format(name, scale(x - 6), scale(518), scale(190), scale(28), scale(20)))
+		skin.extend(layout.keys(3))
 		skin.append("<widget name=\"help\" position=\"{0},{1}\" size=\"{2},{3}\" font=\"Regular;{4}\" foregroundColor=\"#00{5:06x}\" backgroundColor=\"#000a0a0c\" halign=\"right\" />".format(scale(690), scale(520), scale(280), scale(28), scale(15), GREY))
 		skin.append("</screen>")
 		self.skin = "\n".join(skin)
@@ -683,7 +907,7 @@ class DmxcsaSettings(Screen):
 
 class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
-	VERSION = "1.0.7"
+	VERSION = "1.1.0"
 	INTERVAL = 1000
 
 	def __init__(self, session):
@@ -691,12 +915,18 @@ class DmxcsaMonitor(Screen):
 		self.skin = self.buildSkin()
 		Screen.__init__(self, session)
 		self.setTitle(_("dmxcsa Monitor"))
-		self.evaluation = Evaluation(Layout.HISTORY)
+		self.evaluations = {}  # For each page, so that its history runs on while another one is shown.
+		self.pages = []
+		self.page = "main"
+		self.main = None  # What the main page shows, a new service starts its history anew.
+		self.paths = None  # How many the module runs, None for a module that does not tell.
+		self.ecm = (None, None, None)  # The last reader, ECM time and CAID of the softcam, of whichever service.
+		self.ecms = {}  # The last reader, ECM time and CAID of each CAID and ECM PID the pages descramble.
 		self.cache = {}
 		self.cpuPrevious = None
-		for name in ("pill",) + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)):
+		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)):
 			self[name] = Pixmap()
-		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "subline", "ecm", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
+		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamvalue", "softcamtitle", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
 		self["ringtitle"] = Label(_("% descrambled"))
 		for index, text in enumerate(Layout.CHAIN_TITLES):
@@ -707,18 +937,21 @@ class DmxcsaMonitor(Screen):
 			self["legend{0}".format(index)] = Label(_(text))
 			self["legendbox{0}".format(index)] = Label("")
 		self["subtitle"] = Label(_("Live descrambling"))
+		self["pagehelp"] = Label("")
 		self["historytitle"] = Label(_("LAST %d SECONDS") % (Layout.HISTORY * Evaluation.BLOCK * self.INTERVAL // 1000))
 		self["author"] = Label("v{0}  ·  {1}".format(self.VERSION, _("by %s") % "keggy6893"))
 		self["key_red"] = StaticText(_("Close"))
 		self["key_green"] = StaticText(_("Details"))
 		self["key_yellow"] = StaticText(_("Events"))
 		self["key_blue"] = StaticText(_("Settings"))
-		self["actions"] = ActionMap(["OkCancelActions", "ColorActions"], {
+		self["actions"] = ActionMap(["OkCancelActions", "ColorActions", "DirectionActions"], {
 			"cancel": self.close,
 			"red": self.close,
 			"green": self.showProc,
 			"yellow": self.showLogs,
-			"blue": self.showSettings
+			"blue": self.showSettings,
+			"up": lambda: self.turn(-1),
+			"down": lambda: self.turn(1)
 		}, -1)
 		self.timer = eTimer()
 		# OpenATV/OpenPLi: callback, VTI/old images: timeout.get(), DreamOS 2.x: timeout.connect()
@@ -757,8 +990,19 @@ class DmxcsaMonitor(Screen):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "center"))
 		x, y, w, h = Layout.RING_TITLE
 		skin.append(label % ("ringtitle", scale(x), scale(y), scale(w), scale(h), scale(17), GREY, "center"))
-		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("ecm", Layout.ECM, 15, COLORS["g"]), ("test", Layout.TEST, 17, COLORS["a"])):
+		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("test", Layout.TEST, 17, COLORS["a"])):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "left"))
+		x, y = layout.chainX(1), Layout.SOFTCAM_Y
+		skin.append(pixmap % ("softcam", scale(x), scale(y), scale(165.5), scale(52), 1))
+		skin.append(pixmap % ("softcamled", scale(x + Layout.CHAIN_WIDTH - 18), scale(y + 19), scale(10), scale(10), 2))
+		skin.append(label % ("softcamvalue", scale(x + 4), scale(y + 14), scale(Layout.CHAIN_WIDTH - 8), scale(22), scale(17), COLORS["g"], "center"))
+		skin.append(label % ("softcamtitle", scale(x + 4), scale(y + 33), scale(Layout.CHAIN_WIDTH - 8), scale(16), scale(12), GREY, "center"))
+		x, y, w, h = Layout.PAGE
+		skin.append(label % ("page", scale(x), scale(y), scale(w), scale(h), scale(20), WHITE, "center"))
+		x, y, w, h = Layout.PAGE_ARROWS
+		skin.append(pixmap % ("pagearrows", scale(x), scale(y), scale(w), scale(h), 2))
+		x, y, w, h = Layout.PAGE_HELP
+		skin.append(label % ("pagehelp", scale(x), scale(y), scale(w), scale(h), scale(20), WHITE, "left"))
 		for index in range(4):
 			x = layout.chainX(index)
 			skin.append(label % ("node{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 8), scale(Layout.CHAIN_WIDTH - 8), scale(36), scale(19), WHITE, "center"))
@@ -813,9 +1057,84 @@ class DmxcsaMonitor(Screen):
 
 	def tick(self):
 		try:
+			self.refresh()
 			self.update()
 		except Exception:  # A changed status format must not take enigma2 down.
 			print_exc()
+
+	def turn(self, step):  # Goes through the paths of the module, shown right away and not only at the next tick.
+		keys = [x[0] for x in self.pages]
+		if len(keys) > 1:
+			self.page = keys[(keys.index(self.page) + step) % len(keys) if self.page in keys else 0]
+			try:
+				self.update()
+			except Exception:
+				print_exc()
+
+	def refresh(self):  # A page for each path of the module, the one of the main picture always first.
+		status = dmxcsaStatus.read()
+		paths = dmxcsaStatus.readPaths() if status else None
+		if paths is not None:  # The sound of the main picture on a path of its own (DreamNextGen) is no service of its own.
+			paths = [x for x in paths if x.get("role") != "audio"]
+		self.paths = None if paths is None else len(paths)
+		# The softcam writes its ecm.info in turn for each service it serves, the ECM PID tells which.
+		reader, milliseconds, caid, pid = dmxcsaStatus.readEcm()
+		self.ecm = (reader, milliseconds, caid)
+		if caid is not None and pid is not None:
+			self.ecms[(caid, pid)] = self.ecm
+		if paths is None:  # Without the paths of the module the page shows its numbers as one.
+			pages = [("main", status, self.serviceName(), "")]
+		else:
+			known = services.known(self.session)
+			main = None
+			current = [sid for sid, (name, roles) in known.items() if "main" in roles]
+			pages = []
+			seen = {}
+			for path in paths:
+				sid = DmxcsaStatus.number(path, "sid")
+				name, roles = known.get(sid, ("", []))
+				transponder = (DmxcsaStatus.number(path, "tsid"), DmxcsaStatus.number(path, "onid"))  # The same for all paths of a demux.
+				name = name or (services.listName(sid, *transponder) if sid else "")
+				decs = path.get("dec", "").split(",")
+				names = []
+				for decSid in [int(x, 16) for x in path.get("decsid", "").split(",") if x.startswith("0x")]:  # The service of each decoder, all on the transponder of the path.
+					decName = known.get(decSid, ("", []))[0] or (services.listName(decSid, *transponder) if decSid else "")
+					if decName and decName not in names:
+						names.append(decName)
+				name = " + ".join(names) or name
+				if path.get("role") == "main" and not any(x[0] == "main" for x in pages):
+					role = "main+pip" if "1" in decs else "main"  # The PiP on the same transponder, one path feeds both decoders.
+					pages.append(("main", dmxcsaStatus.pathStatus(status, path), name or self.serviceName(), role))
+					main = (path["node"], sid)
+					continue
+				if path.get("role") == "pip":
+					role = "pip"
+				elif path.get("role") == "main":
+					role = "main"
+				else:  # A reader: what enigma2 does with it, as far as it tells.
+					role = "stream" if "stream" in roles else "recording" if "recording" in roles else "timeshift" if sid in current else "dvr"
+				key = "{0}:{1}".format(path["node"], sid)
+				seen[key] = seen.get(key, 0) + 1
+				if seen[key] > 1:  # Several readers of one service, each a page of its own.
+					key = "{0}#{1}".format(key, seen[key])
+				pages.append((key, dmxcsaStatus.pathStatus(status, path), name or "{0}  ·  SID 0x{1:04X}".format(path["node"], sid), role))
+			if not any(x[0] == "main" for x in pages):  # The main picture without the module, e.g. a free channel.
+				pages.append(("main", dmxcsaStatus.idleStatus(status), self.serviceName(), "main"))
+				main = ("", self.serviceName())
+			if main != self.main:
+				self.main = main
+				self.evaluations.pop("main", None)
+			pages.sort(key=lambda x: 0 if x[0] == "main" else 1 if x[3] == "pip" else 2)
+		evaluations = {}
+		for key, pageStatus, name, role in pages:
+			evaluations[key] = self.evaluations.get(key) or Evaluation(Layout.HISTORY)
+			evaluations[key].update(pageStatus)
+		self.evaluations = evaluations
+		self.pages = pages
+		wanted = set(x for page in pages for group in page[1].get("ecms") or [] for x in group)
+		self.ecms = {x: y for x, y in self.ecms.items() if x in wanted}  # Not those of a service before or of a fast channel change.
+		if self.page not in evaluations:
+			self.page = "main"
 
 	def setPixmap(self, widget, name):
 		if self.cache.get(widget) != name:
@@ -841,21 +1160,31 @@ class DmxcsaMonitor(Screen):
 	def serviceName(self):
 		service = self.session.nav.getCurrentService()
 		info = service and service.info()
-		name = info.getName() if info else ""
-		# The emphasis marks of DVB names, under Python 2 as their UTF-8 bytes, a lone byte of which breaks the name.
-		for mark in ("\xc2\x86", "\xc2\x87", "\x86", "\x87"):
-			name = name.replace(mark, "")
-		return name.strip()
+		return services.clean(info.getName() if info else "")
 
 	def update(self):
-		status = dmxcsaStatus.read()
-		evaluation = self.evaluation
-		evaluation.update(status)
+		keys = [x[0] for x in self.pages]
+		key, status, name, role = self.pages[keys.index(self.page)]
+		evaluation = self.evaluations[key]
 		color, text = evaluation.state(status)
 		self.setPixmap("pill", "pill_{0}".format(color))
 		self.setText("pilltext", text)
 		self.setColor("pilltext", COLORS[color] if color != "d" else 0xb4b4b8)
-		self.setText("service", self.serviceName() or "–")
+		self.setText("service", name or "–")
+		self.setText("page", "  ·  ".join(x for x in (" + ".join(_(Layout.ROLES[x]) for x in role.split("+")) if role else "", "{0} / {1}".format(keys.index(key) + 1, len(keys)) if len(keys) > 1 else "") if x))
+		paging = len(keys) > 1
+		if self.cache.get("paging") != paging:
+			self.cache["paging"] = paging
+			if paging:
+				self.setPixmap("pagearrows", "arrows")
+				self["pagearrows"].show()
+			else:
+				self["pagearrows"].hide()
+		self.setText("pagehelp", _("Scroll") if paging else "")
+		count = self.paths
+		self.setText("subtitle", _("Live descrambling") if not count else "{0}  ·  {1}".format(_("Live descrambling"), _("1 service") if count == 1 else _("%d services") % count))
+		decoder = role.split("+")[0] in ("", "main", "pip")
+		self.setText("nodetitle3", _("Video/Audio") if decoder else _(Layout.ROLES[role]))
 		active = bool(status and status["active"])
 		if status is None:
 			self.setText("subline", _("dmxcsa is not loaded"))
@@ -868,8 +1197,9 @@ class DmxcsaMonitor(Screen):
 				self.setText("extra{0}".format(index), "")
 			nodes = ("–", _("off"), "–", _("Decoder"))
 		else:
-			self.updateCounters(status, color, active)
-			nodes = (status["source"] or "–", status["algo"] or "CSA", status["target"] or "–", _("Decoder")) if active else ("–", _("ready") if status["enabled"] else _("off"), "–", _("Decoder"))
+			self.updateCounters(status, evaluation, color, active)
+			sink = _("Decoder") if decoder else _("Reader")
+			nodes = (status["source"] or "–", status["algo"] or "CSA", status["target"] or "–", sink) if active else ("–", _("ready") if status["enabled"] else _("off"), "–", sink)
 		for index, node in enumerate(nodes):
 			self.setText("node{0}".format(index), node)
 			self.setPixmap("led{0}".format(index), "led_{0}".format((color if color != 'd' else 'g') if active else 'd'))
@@ -880,7 +1210,7 @@ class DmxcsaMonitor(Screen):
 		else:
 			self["historyframe"].instance.move(ePoint(*self.framePositions[evaluation.last]))
 			self["historyframe"].show()
-		self.updateEcm(active)
+		self.updateEcm(status, active, key)
 		self.updateTest()
 		self.updateSystem(status)
 
@@ -888,18 +1218,21 @@ class DmxcsaMonitor(Screen):
 		waiting = dmxcsaConfig.testWaiting()
 		self.setText("test", "" if not waiting else _("Test: next CW will be wrong ...") if waiting == "bad" else _("Test: next CW comes %s ms late ...") % waiting)
 
-	def updateEcm(self, active):  # Only while dmxcsa descrambles, the file of a channel before can stay behind.
-		reader, milliseconds = dmxcsaStatus.readEcm() if active else (None, None)
-		parts = []
-		if reader:
-			parts.append("Reader: {0}".format(reader))
-		if milliseconds is not None:
-			parts.append("ECM: {0} ms".format(milliseconds))
-		self.setText("ecm", "  ·  ".join(parts))
-		self.setColor("ecm", COLORS["g" if milliseconds is None or milliseconds < 500 else "a" if milliseconds < 1500 else "r"])
+	def updateEcm(self, status, active, key):  # Only while dmxcsa descrambles, the file of a channel before can stay behind.
+		reader = milliseconds = caid = None
+		if active and status.get("ecms") is not None:  # The entry of the service of this page, the one of its first decoder first.
+			reader, milliseconds, caid = next((self.ecms[x] for group in status["ecms"] for x in group if x in self.ecms), (None, None, None))
+		elif active and key == "main":  # Without the CA systems of the module the last entry, of the main picture or not.
+			reader, milliseconds, caid = self.ecm
+		color = "d" if milliseconds is None else "g" if milliseconds < 500 else "a" if milliseconds < 1500 else "r"
+		self.setPixmap("softcam", "softcam_{0}".format(color))
+		self.setPixmap("softcamled", "led_{0}".format(color))
+		self.setText("softcamvalue", "–" if milliseconds is None else "{0} ms".format(milliseconds))
+		self.setColor("softcamvalue", GREY if color == "d" else COLORS[color])
+		self.setText("softcamtitle", "  ·  ".join(x for x in (dmxcsaStatus.softcamName(), reader, None if caid is None else "{0:04X}".format(caid)) if x))
 
-	def updateCounters(self, status, color, active):
-		delta = self.evaluation.delta
+	def updateCounters(self, status, evaluation, color, active):
+		delta = evaluation.delta
 		hint = ""
 		if delta.get("noKey", 0) > 3:
 			hint = "   ·   {0}".format(_('packets without CW'))
@@ -917,8 +1250,8 @@ class DmxcsaMonitor(Screen):
 		self.setText("percent", Format.percentText(percent))
 		self.setText("packets", "{0} / {1}".format(Format.thousands(status['descrambled']), Format.thousands(status['scrambled'])) if status["scrambled"] else _("0 scrambled packets"))
 		self.setColor("packets", COLORS[ringColor])
-		self.setText("live", "LIVE {0} s:  {1} %".format(self.INTERVAL // 1000, Format.percentText(self.evaluation.live)) if self.evaluation.live is not None else "LIVE {0} s:  –".format(self.INTERVAL // 1000))
-		interval = self.evaluation.interval or self.INTERVAL / 1000.0
+		self.setText("live", "LIVE {0} s:  {1} %".format(self.INTERVAL // 1000, Format.percentText(evaluation.live)) if evaluation.live is not None else "LIVE {0} s:  –".format(self.INTERVAL // 1000))
+		interval = evaluation.interval or self.INTERVAL / 1000.0
 		if interval < 0.3 or interval > 30:
 			interval = self.INTERVAL / 1000.0
 		packets = delta.get("descrambled", 0)

@@ -42,11 +42,17 @@ msgstr "STÖRUNG"
 msgid "NO ERRORS"
 msgstr "FEHLERFREI"
 
-msgid "UP/DOWN scroll"
-msgstr "▲▼ blättern"
+msgid "scroll"
+msgstr "blättern"
 
 msgid "OK/EXIT close"
 msgstr "OK / EXIT schließen"
+
+msgid "Show CWs"
+msgstr "CWs zeigen"
+
+msgid "Hide CWs"
+msgstr "CWs verbergen"
 
 msgid "by %s"
 msgstr "von %s"
@@ -233,3 +239,33 @@ msgstr "Test: nächstes CW wird falsch ..."
 
 msgid "Test: next CW comes %s ms late ..."
 msgstr "Test: nächstes CW kommt %s ms später ..."
+
+msgid "Main picture"
+msgstr "Hauptbild"
+
+msgid "PiP"
+msgstr "PiP"
+
+msgid "Recording"
+msgstr "Aufnahme"
+
+msgid "Stream"
+msgstr "Stream"
+
+msgid "Timeshift"
+msgstr "Timeshift"
+
+msgid "Stream/Recording"
+msgstr "Stream/Aufnahme"
+
+msgid "Reader"
+msgstr "Leser"
+
+msgid "Scroll"
+msgstr "Blättern"
+
+msgid "1 service"
+msgstr "1 Sender"
+
+msgid "%d services"
+msgstr "%d Sender"

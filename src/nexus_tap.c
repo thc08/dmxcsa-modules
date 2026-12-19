@@ -16,6 +16,8 @@
  *  - NEXUS_RecpumpSettings: data.dataReady, the callback desc from the second
  *    word on - a recpump does not start without one. It is never called for
  *    a client in the kernel, the tap is read by polling, as the api allows.
+ * An older Nexus, as the mips drivers that hide their names carry it, has
+ * either two words or one word earlier, see NX_OPEN_THRESHOLD.
  * Both as the drivers themselves set them, see bcm7335_recpump_start_pidchannel
  * (Vu+) and dev_dmx_feed_start (Gigablue).
  */
@@ -24,11 +26,25 @@
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#ifdef DMXCSA_RECPUMP
+#include <linux/semaphore.h>
+#include <linux/uaccess.h>
+#include "dvbdev.h"
+#include "dmxdev.h"
+#include "dvb_demux.h"
+#endif
 #include "dmxcsa.h"
 
 #define NEXUS_ANY_ID	0xFEFEFEFE
 #define NX_SETTINGS	1024		/* room for any of the settings structs */
 #define NX_THRESHOLD	(TS_LEN * 64)
+/* the word of the open settings the threshold is, and of the settings the
+ * first callback; the Vu+ drivers for mips are as new as the arm ones */
+#define NX_OPEN_THRESHOLD	(nx_old() ? 2 : 4)
+#define NX_CALLBACK		(nx_old() ? 0 : 1)
+/* that older Nexus knows no "any" number: ours are the last third of its 24,
+ * the driver takes its own from 0 on and skips one that is in use */
+#define NX_OLD_FIRST	16
 #define NX_PIDS		16		/* as many as a tap carries */
 
 /*
@@ -100,6 +116,15 @@ static int ngot;
 static int driver;
 static struct module *hidden_mod;
 
+static bool nx_old(void)
+{
+#ifdef DMXCSA_RECPUMP
+	return driver == NX_HIDDEN;
+#else
+	return false;
+#endif
+}
+
 /* the decoder's clock, see nx_clock(); all of them or none */
 static void (*p_stcget)(void *, void *);
 static int (*p_stcset)(void *, const void *);
@@ -117,6 +142,26 @@ static void *nx_get(const char *name)
 	return p;
 }
 
+/*
+ * A Vu+ driver in one piece (dvb-bcm7356 and its kin up to 2019, dvb-bcm7362)
+ * carries Nexus within the chip module and exports none of it: its functions
+ * are looked up by name like the parser band, whose module is held. Nothing
+ * else will do on a driver that clears the scrambling bits of what it records
+ * itself (a vusolo2 one of 2017): its own tap names no parity.
+ */
+static void *nx_named(const char *name)
+{
+	unsigned long a = dmxcsa_ksym(name);
+	bool in;
+
+	if (!a || !vuband_mod)
+		return NULL;
+	preempt_disable();
+	in = dmxcsa_module_at(a) == vuband_mod;
+	preempt_enable();
+	return in ? (void *)a : NULL;
+}
+
 static void nx_put_all(void)
 {
 	while (ngot)
@@ -126,6 +171,38 @@ static void nx_put_all(void)
 static void nx_data_ready(void *ctx, int param)
 {
 	/* never called for a client in the kernel, see above */
+}
+
+static bool vuband_get(void);
+static void vuband_put(void);
+
+/* the api of a Vu+ driver in one piece; all of it or none */
+static bool nx_whole(void)
+{
+	if (!vuband_get())
+		return false;
+	p_getdefopen = nx_named("NEXUS_Recpump_GetDefaultOpenSettings");
+	p_open = nx_named("NEXUS_Recpump_Open");
+	p_getsettings = nx_named("NEXUS_Recpump_GetSettings");
+	p_setsettings = nx_named("NEXUS_Recpump_SetSettings");
+	p_pcgetdef = nx_named("NEXUS_PidChannel_GetDefaultSettings");
+	p_pcopen = nx_named("NEXUS_PidChannel_Open");
+	p_pcclose = nx_named("NEXUS_PidChannel_Close");
+	p_addpc = nx_named("NEXUS_Recpump_AddPidChannel");
+	p_rmpc = nx_named("NEXUS_Recpump_RemovePidChannel");
+	p_start = nx_named("NEXUS_Recpump_Start");
+	p_stop = nx_named("NEXUS_Recpump_Stop");
+	p_removeall = nx_named("NEXUS_Recpump_RemoveAllPidChannels");
+	p_close = nx_named("NEXUS_Recpump_Close");
+	p_getbuf = nx_named("NEXUS_Recpump_GetDataBuffer");
+	p_readcomplete = nx_named("NEXUS_Recpump_DataReadComplete");
+	if (p_getdefopen && p_open && p_getsettings && p_setsettings &&
+	    p_pcgetdef && p_pcopen && p_pcclose && p_addpc && p_rmpc &&
+	    p_start && p_stop && p_removeall && p_close && p_getbuf &&
+	    p_readcomplete)
+		return true;
+	vuband_put();
+	return false;
 }
 
 /* the module the api comes from: the drivers the parser band is known for */
@@ -184,7 +261,8 @@ static int vuband(int src)
 /* the first number of ours on the Vu+ driver, 0 = not known */
 static unsigned int vu_first_get(void)
 {
-	void (*caps)(void *) = nx_get("NEXUS_GetTransportCapabilities");
+	void (*caps)(void *) = ngot ? nx_get("NEXUS_GetTransportCapabilities") :
+				      nx_named("NEXUS_GetTransportCapabilities");
 	u32 *c;
 	unsigned int n = 0;
 
@@ -201,6 +279,61 @@ static unsigned int vu_first_get(void)
 		return 0;
 	return n - n / 3;
 }
+
+/*
+ * The older Nexus counts the users of a pid channel without a lock of its own;
+ * its driver does all of that under one semaphore per adapter, and so do we.
+ * What a demux keeps for itself names it: its number, the adapter's part,
+ * which begins with the semaphore and holds the demux too, and its parser
+ * band, of the same number. One that does not look like that has no gate, and
+ * the tap stays the driver's.
+ */
+#ifdef DMXCSA_RECPUMP
+#define NX_ADAPTER_MAX	16384		/* the adapter's part, at most */
+static struct dvb_device *gate_dev;
+static struct semaphore *gate;
+
+static bool nx_gate_get(void)
+{
+	struct dmxdev *dd = gate_dev ? gate_dev->priv : NULL;
+	struct dvb_demux *dmx = dd ? (struct dvb_demux *)dd->demux : NULL;
+	unsigned long at = (unsigned long)dmx, part;
+	u32 w[3];
+
+	if (!dmx || probe_kernel_read(w, dmx->priv, sizeof(w)))
+		return false;
+	part = w[1];
+	if (w[0] != gate_dev->id || w[2] != gate_dev->id || (part & 3) ||
+	    at <= part || at - part >= NX_ADAPTER_MAX ||
+	    ((struct semaphore *)part)->count > 1)
+		return false;
+	gate = (struct semaphore *)part;
+	return true;
+}
+
+/* a node of the driver's, before nx_init() */
+void nx_demux(struct dvb_device *d)
+{
+	gate_dev = d;
+}
+
+static void nx_lock(void)
+{
+	if (gate)
+		down(gate);
+}
+
+static void nx_unlock(void)
+{
+	if (gate)
+		up(gate);
+}
+#else
+static bool nx_gate_get(void) { return true; }
+void nx_demux(struct dvb_device *d) { }
+static void nx_lock(void) { }
+static void nx_unlock(void) { }
+#endif
 
 int nx_init(void)
 {
@@ -223,7 +356,9 @@ int nx_init(void)
 	p_readcomplete = nx_get("NEXUS_Recpump_DataReadComplete");
 	if (ngot == 15)
 		driver = nx_driver(p_open);
-	if (!ngot) {
+	if (!ngot && nx_whole()) {
+		driver = NX_VUPLUS;
+	} else if (!ngot) {
 		/* a driver that hides its names: found by their shape, its
 		 * module held for as long as they are used */
 		unsigned long fn[NXF_N];
@@ -246,9 +381,10 @@ int nx_init(void)
 			p_getbuf = (void *)fn[NXF_GETBUF];
 			p_readcomplete = (void *)fn[NXF_READCOMPLETE];
 			driver = NX_HIDDEN;
+			vu_first = nx_old() ? NX_OLD_FIRST : 0;
 		}
 	}
-	if (driver == NX_VUPLUS && !vuband_get()) {
+	if (driver == NX_VUPLUS && !p_vuband && !vuband_get()) {
 		pr_info("dmxcsa: the Vu+ driver tells no parser band, the tap stays its own\n");
 		driver = NX_NONE;
 	}
@@ -259,6 +395,14 @@ int nx_init(void)
 			vuband_put();
 			driver = NX_NONE;
 		}
+	}
+	if (nx_old() && !nx_gate_get()) {
+		pr_info("dmxcsa: %s: no semaphore of the driver's, the tap stays its own\n",
+			hidden_mod->name);
+		module_put(hidden_mod);
+		hidden_mod = NULL;
+		vu_first = 0;
+		driver = NX_NONE;
 	}
 	if (driver == NX_NONE) {
 		nx_put_all();
@@ -301,11 +445,13 @@ int nx_init(void)
  * The driver sets it at each start of a decoder, so does this, after it.
  *
  * Its module keeps the handles of its clocks at fixed places, looked for once.
- * Each Nexus object names its type at NX_OBJ_TYPE; a driver that keeps it
- * elsewhere shows none and is left as it is.
+ * Each Nexus object points to a description of its type, which begins with an
+ * offset and the type's name. A debug build of Nexus has the pointer one word
+ * further on. A driver that keeps it elsewhere shows none and is left as it is.
  */
 #ifdef CONFIG_ARM
-#define NX_OBJ_TYPE	76
+#define NX_OBJ_DESC	24
+#define NX_DESC_NAME	4
 #define NX_CLOCKS	16		/* one per decoder, some kept twice */
 #define NX_CLOCK_TRIES	3
 #define NX_STC_MODE	0		/* words of the clock's settings */
@@ -320,21 +466,36 @@ enum { SYNC_OFF, SYNC_MUTED, SYNC_UNMUTED };	/* what is out of step meanwhile */
 static u32 *clocks[NX_CLOCKS];
 static int nclocks, clock_tries;
 
+/* the word at that place if it points into the driver, else 0 */
+static u32 nx_own_word(u32 at)
+{
+	struct module *mod;
+	bool in;
+	u32 v;
+
+	if ((at & 3) || p_peek(&v, (void *)at, sizeof(v)))
+		return 0;
+	preempt_disable();
+	mod = v ? dmxcsa_module_at(v) : NULL;
+	in = mod && mod == dmxcsa_module_at((unsigned long)p_stcset);
+	preempt_enable();
+	return in ? v : 0;
+}
+
 static bool nx_is_clock(u32 obj)
 {
-	static const char type[] = "#NEXUS_SimpleStcChannel";
+	static const char type[] = "NEXUS_SimpleStcChannel";
 	char name[sizeof(type)];
-	bool in;
 	u32 at;
 
 	/* ordinary memory only, what else is there may be a register */
-	if ((obj & 3) || !virt_addr_valid(obj) ||
-	    p_peek(&at, (void *)(obj + NX_OBJ_TYPE), sizeof(at)))
+	if ((obj & 3) || !virt_addr_valid(obj))
 		return false;
-	preempt_disable();
-	in = at && dmxcsa_module_at(at) == dmxcsa_module_at((unsigned long)p_stcset);
-	preempt_enable();
-	return in && !p_peek(name, (void *)at, sizeof(name)) &&
+	at = nx_own_word(obj + NX_OBJ_DESC);
+	if (!at)
+		at = nx_own_word(obj + NX_OBJ_DESC + sizeof(at));
+	at = at ? nx_own_word(at + NX_DESC_NAME) : 0;
+	return at && !p_peek(name, (void *)at, sizeof(name)) &&
 	       !memcmp(name, type, sizeof(type));
 }
 
@@ -426,6 +587,7 @@ void nx_clock(struct module *drv) { }
 void nx_exit(void)
 {
 	driver = NX_NONE;
+	vu_first = 0;
 	nx_put_all();
 	vuband_put();
 	if (hidden_mod)
@@ -452,7 +614,7 @@ int nx_band(int node, int src, int dvr_base)
 	return -1;
 }
 
-struct nxtap *nx_open(int band)
+static struct nxtap *nx_open_locked(int band)
 {
 	struct nxtap *t;
 	u32 *s;
@@ -466,8 +628,8 @@ struct nxtap *nx_open(int band)
 	t->band = band;
 	t->id = -1;
 	p_getdefopen(s);
-	s[4] = NX_THRESHOLD;			/* data.dataReadyThreshold */
-	if (driver == NX_VUPLUS) {
+	s[NX_OPEN_THRESHOLD] = NX_THRESHOLD;	/* data.dataReadyThreshold */
+	if (vu_first) {
 		int i;
 
 		/* the lowest number of ours not open; one the api refuses,
@@ -488,9 +650,9 @@ struct nxtap *nx_open(int band)
 		goto fail;
 	memset(s, 0, NX_SETTINGS);
 	p_getsettings(t->rp, s);
-	s[1] = (u32)(unsigned long)nx_data_ready;	/* data.dataReady */
-	s[2] = 0;
-	s[3] = 0;
+	s[NX_CALLBACK] = (u32)(unsigned long)nx_data_ready;	/* data.dataReady */
+	s[NX_CALLBACK + 1] = 0;
+	s[NX_CALLBACK + 2] = 0;
 	if (p_setsettings(t->rp, s)) {
 		p_close(t->rp);
 		if (t->id >= 0)
@@ -505,12 +667,23 @@ fail:
 	return NULL;
 }
 
+struct nxtap *nx_open(int band)
+{
+	struct nxtap *t;
+
+	nx_lock();
+	t = nx_open_locked(band);
+	nx_unlock();
+	return t;
+}
+
 void nx_close(struct nxtap *t)
 {
 	int i;
 
 	if (!t)
 		return;
+	nx_lock();
 	if (t->started)
 		p_stop(t->rp);
 	p_removeall(t->rp);
@@ -519,11 +692,12 @@ void nx_close(struct nxtap *t)
 		clear_bit(t->id, &nx_own);
 	for (i = 0; i < t->n; i++)
 		p_pcclose(t->pch[i]);
+	nx_unlock();
 	kfree(t);
 }
 
 /* the recpump carries exactly these pids; 0 = all came on */
-int nx_pids(struct nxtap *t, const u16 *want, int n)
+static int nx_pids_locked(struct nxtap *t, const u16 *want, int n)
 {
 	u32 *s;
 	int i, j, ret = 0;
@@ -554,8 +728,9 @@ int nx_pids(struct nxtap *t, const u16 *want, int n)
 		if (i < t->n)
 			continue;
 		memset(s, 0, NX_SETTINGS);
-		p_pcgetdef(s);
-		pc = p_pcopen(t->band, want[j], s);
+		if (p_pcgetdef)
+			p_pcgetdef(s);
+		pc = p_pcopen(t->band, want[j], p_pcgetdef ? s : NULL);
 		if (!pc) {
 			ret = -EBUSY;
 			continue;
@@ -574,6 +749,16 @@ int nx_pids(struct nxtap *t, const u16 *want, int n)
 			return -EIO;
 		t->started = true;
 	}
+	return ret;
+}
+
+int nx_pids(struct nxtap *t, const u16 *want, int n)
+{
+	int ret;
+
+	nx_lock();
+	ret = nx_pids_locked(t, want, n);
+	nx_unlock();
 	return ret;
 }
 
@@ -609,4 +794,14 @@ MODULE_PARM_DESC(recpump, "0/1");
 bool nx_usable(void)
 {
 	return driver != NX_NONE && READ_ONCE(recpump);
+}
+
+/* the sound decoder has next to nothing in hand, see feed_min() */
+bool nx_sound_short(void)
+{
+#ifdef CONFIG_ARM
+	return driver == NX_HIDDEN;
+#else
+	return false;
+#endif
 }

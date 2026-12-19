@@ -343,6 +343,7 @@ size_t line_take(struct line *l, u8 *out, size_t max, u64 now_ns, int delay_ms)
 
 		if (!got)
 			l->out_ns = h.stamp_ns;
+		l->out_end_ns = h.stamp_ns;
 		n = min_t(size_t, h.len - l->head_off, max - got);
 		memcpy(out + got, p + HDR + l->head_off, n);
 		got += n;
