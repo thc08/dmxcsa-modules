@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0
+
+- Every service the module descrambles has a page of its own: the main
+  picture, picture in picture, a recording or a stream, each with its
+  name and its own figures. UP and DOWN change the page, and the key bar
+  says so when there is more than one. Pages come and go while the
+  monitor is open.
+- The reader, CAID and ECM time of the softcam are shown in a box of
+  their own under dmxcsa, for the service of the page, together with the
+  name of the softcam. The box is green, yellow or red by the ECM time.
+- The arrows of the hint in the details window are shown with every skin.
+  Until now they were missing under DreamOS with the Merlin skin, and the
+  hint stayed in English there.
+
 ## 1.0.7
 
 - While the module holds the stream back for a late CW, the blocks of the
