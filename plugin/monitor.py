@@ -1042,7 +1042,7 @@ class DmxcsaSettings(Screen):
 
 class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
-	VERSION = "1.1.0"
+	VERSION = "1.1.1"
 	INTERVAL = 1000
 	LEAD_SHORT = 100  # Milliseconds, a word with less lead is shown in yellow.
 	ECM_INTERVAL = 100  # The softcam rewrites the ecm.info for each service it serves, often a few 100 ms apart.

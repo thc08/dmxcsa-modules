@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.1
+
+- Every box of the chain names its type in the corner and shows a line
+  of detail: the tuner, the share of the descrambling capacity and the
+  crypto period, the delay and how often it was raised, the picture and
+  the packets without a CW. Tuner, shadow and decoder turn yellow or red
+  on a problem. The row with errors and delay is gone.
+- Beside the arrow from the softcam to dmxcsa stands the lead of the CW,
+  how long before its period it came. The softcam box takes its colour
+  from it, so a slow ECM time stays green as long as the delay covers it.
+- The softcam box also works with the other formats of the ecm.info, and
+  its time follows every entry the softcam writes.
+- Each block of the history shows its second, and the blocks where a
+  crypto period begins are marked with odd or even: yellow when the CW
+  came too late for the delay, red when it was wrong.
+- The test in the settings goes to the service of the page shown, and
+  its hint stays on screen for a few seconds.
+- The capacity of the box stands in the system line.
+- The shadow box says FCC when the service started from what the fast
+  channel change kept ready, the reason why the delay is above 100 ms
+  right after the zap.
+- The time of the box stands at the right of the line with the box and
+  its image.
+
 ## 1.1.0
 
 - Every service the module descrambles has a page of its own: the main
